@@ -393,10 +393,12 @@ namespace ipset
         // 设置网卡ip地址
         public bool SetNetworkAdapter()
         {
-            //检查合格保存当前网卡状态，以备可以回退一次
-            if (!Savelastip())
+            // 在可能从后台线程调用本方法前，确保需要的UI相关校验在UI线程执行
+            bool saveOk = false;
+            TextBox_Message.Dispatcher.Invoke(() => { saveOk = Savelastip(); });
+            if (!saveOk)
             {
-                MessageBox.Show("保存历史IP信息不成功，请刷新网卡信息后再尝试");
+                TextBox_Message.Dispatcher.Invoke(() => { MessageBox.Show("保存历史IP信息不成功，请刷新网卡信息后再尝试"); });
                 return false;
             }
 
@@ -437,15 +439,20 @@ namespace ipset
                     sw.Stop();
                 }
                 catch { }
-                SelectNetCard();
-                ChangeUI();
-                AddMessage($"IP={TextBox_IP1.Text ?? ""} 掩码={TextBox_Mask1.Text ?? ""} 网关={TextBox_GateWay.Text ?? ""}");
+                // UI 更新需在主线程执行
+                TextBox_Message.Dispatcher.Invoke(() => { SelectNetCard(); ChangeUI(); });
+                // 从UI线程安全读取文本并在日志中输出，避免在后台线程直接访问控件属性
+                string ip1 = "", mask1 = "", gw = "";
+                TextBox_Message.Dispatcher.Invoke(() => { ip1 = TextBox_IP1.Text ?? ""; mask1 = TextBox_Mask1.Text ?? ""; gw = TextBox_GateWay.Text ?? ""; });
+                AddMessage($"IP={ip1} 掩码={mask1} 网关={gw}");
                 AddMessage("-------------网卡自动获取IP地址结束---------------");
                 return true;
             }
 
             //不是动态则检查IP是否合法，不合法直接退出
-            if (!Checkinput())
+            bool checkOk = false;
+            TextBox_Message.Dispatcher.Invoke(() => { checkOk = Checkinput(); });
+            if (!checkOk)
             {
                 AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
                 return false;
@@ -516,8 +523,7 @@ namespace ipset
                 }
             }
             AddMessage("---------------修改网卡结束-----------------");
-            SelectNetCard();
-            ChangeUI();
+            TextBox_Message.Dispatcher.Invoke(() => { SelectNetCard(); ChangeUI(); });
             return true;
         }
 
@@ -1322,9 +1328,27 @@ namespace ipset
             }
         }
 
-        private void Botton_ApplyConfig_Click(object sender, RoutedEventArgs e)
+        private async void Botton_ApplyConfig_Click(object sender, RoutedEventArgs e)
         {
-            SetNetworkAdapter();
+            // 应用配置期间禁用“应用”和“刷新”按钮，防止重复操作
+            Botton_ApplyConfig.IsEnabled = false;
+            Botton_RefreshConfig.IsEnabled = false;
+            try
+            {
+                // 在后台线程执行修改网卡操作，避免 UI 卡顿
+                bool result = await Task.Run(() => SetNetworkAdapter());
+                AddMessage($"应用配置完成，结果: {(result ? "成功" : "失败")}");
+            }
+            catch (Exception ex)
+            {
+                AddMessage("应用配置时出错: " + ex.Message);
+            }
+            finally
+            {
+                // 恢复按钮可用性
+                Botton_ApplyConfig.IsEnabled = true;
+                Botton_RefreshConfig.IsEnabled = true;
+            }
         }
 
         private void Botton_PreventIP_Click(object sender, RoutedEventArgs e)
