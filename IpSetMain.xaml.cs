@@ -448,7 +448,7 @@ namespace ipset
                 // 从UI线程安全读取文本并在日志中输出，避免在后台线程直接访问控件属性
                 string ip1 = "", mask1 = "", gw = "";
                 TextBox_Message.Dispatcher.Invoke(() => { ip1 = TextBox_IP1.Text ?? ""; mask1 = TextBox_Mask1.Text ?? ""; gw = TextBox_GateWay.Text ?? ""; });
-                AddMessage($"IP={ip1} 掩码={mask1} 网关={gw}");
+                AddMessage($"获得了 IP={ip1} 掩码={mask1} 网关={gw}");
                 AddMessage("-------------网卡自动获取IP地址结束---------------");
                 return true;
             }
@@ -526,8 +526,8 @@ namespace ipset
                     RunNetshCommand(DNS2Command);
                 }
             }
-            AddMessage("---------------修改网卡结束-----------------");
             TextBox_Message.Dispatcher.Invoke(() => { SelectNetCard(); ChangeUI(); });
+            AddMessage("---------------修改网卡结束-----------------");
             return true;
         }
 
