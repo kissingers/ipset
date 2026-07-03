@@ -157,7 +157,7 @@ namespace ipset
             {
                 using (var collection = new ManagementObjectSearcher("SELECT * FROM Win32_NetworkAdapter"))
                 {
-                    foreach (ManagementObject mo in collection.Get())
+                    foreach (ManagementObject mo in collection.Get().Cast<ManagementObject>())
                     {
                         string nicName = mo["NetConnectionID"]?.ToString();
                         if (string.IsNullOrEmpty(nicName))
@@ -209,7 +209,7 @@ namespace ipset
                 var adapterList = adapterSearcher.Get();
 
                 int index = 0;
-                foreach (ManagementObject mo in adapterList)
+                foreach (ManagementObject mo in adapterList.Cast<ManagementObject>())
                 {
 
                     if (mo["NetConnectionID"] == null)  //只处理带有 NetConnectionID 的网卡
@@ -251,7 +251,7 @@ namespace ipset
                     string currentMac = mo["MACAddress"]?.ToString();
                     if (!string.IsNullOrEmpty(currentMac))
                     {
-                        foreach (ManagementObject ipMo in ipConfigList)
+                        foreach (ManagementObject ipMo in ipConfigList.Cast<ManagementObject>())
                         {
                             if (ipMo["MACAddress"]?.ToString() == currentMac)
                             {
@@ -812,68 +812,58 @@ namespace ipset
                     try
                     {
                         // 需要禁用但要保留默认颜色的按钮（网卡启用/停用和 CPing）不在此处改变颜色
-                        var applyBtn = this.FindName("Botton_ApplyConfig") as Button;
-                        if (applyBtn != null)
+                        if (this.FindName("Botton_ApplyConfig") is Button applyBtn)
                         {
                             applyBtn.IsEnabled = false;
                             applyBtn.Opacity = 0.5; // 半透明表示因权限被禁用
                         }
 
-                        var turnBtn = this.FindName("Button_TurnCardOnOff") as Button;
-                        if (turnBtn != null) turnBtn.IsEnabled = false; // 网卡启用/停用保留默认外观
+                        if (this.FindName("Button_TurnCardOnOff") is Button turnBtn) turnBtn.IsEnabled = false; // 网卡启用/停用保留默认外观
 
-                        var changeNameBtn = this.FindName("Button_ChangeCardName") as Button;
-                        if (changeNameBtn != null)
+                        if (this.FindName("Button_ChangeCardName") is Button changeNameBtn)
                         {
                             changeNameBtn.IsEnabled = false;
                             changeNameBtn.Opacity = 0.5;
                         }
 
-                        var randMacBtn = this.FindName("Botton_RandomMAC") as Button;
-                        if (randMacBtn != null)
+                        if (this.FindName("Botton_RandomMAC") is Button randMacBtn)
                         {
                             randMacBtn.IsEnabled = false;
                             randMacBtn.Opacity = 0.5;
                         }
 
-                        var manualMacBtn = this.FindName("Botton_ManualMAC") as Button;
-                        if (manualMacBtn != null)
+                        if (this.FindName("Botton_ManualMAC") is Button manualMacBtn)
                         {
                             manualMacBtn.IsEnabled = false;
                             manualMacBtn.Opacity = 0.5;
                         }
 
-                        var defaultMacBtn = this.FindName("Botton_DefaultMAC") as Button;
-                        if (defaultMacBtn != null)
+                        if (this.FindName("Botton_DefaultMAC") is Button defaultMacBtn)
                         {
                             defaultMacBtn.IsEnabled = false;
                             defaultMacBtn.Opacity = 0.5;
                         }
 
-                        var manualMtuBtn = this.FindName("Botton_ManualMTU") as Button;
-                        if (manualMtuBtn != null)
+                        if (this.FindName("Botton_ManualMTU") is Button manualMtuBtn)
                         {
                             manualMtuBtn.IsEnabled = false;
                             manualMtuBtn.Opacity = 0.5;
                         }
 
-                        var defaultMtuBtn = this.FindName("Botton_DefaultMTU") as Button;
-                        if (defaultMtuBtn != null)
+                        if (this.FindName("Botton_DefaultMTU") is Button defaultMtuBtn)
                         {
                             defaultMtuBtn.IsEnabled = false;
                             defaultMtuBtn.Opacity = 0.5;
                         }
 
-                        var saveFanganBtn = this.FindName("Botton_SaveFangAn") as Button;
-                        if (saveFanganBtn != null)
+                        if (this.FindName("Botton_SaveFangAn") is Button saveFanganBtn)
                         {
                             // 保存方案无需管理员权限，保持可用，无需改变颜色
                             saveFanganBtn.IsEnabled = true;
                         }
 
                         // 菜单项，如存在则禁用“应用”项
-                        var miApply = this.FindName("FanAn_MenuItem_Apply") as MenuItem;
-                        if (miApply != null) miApply.IsEnabled = false;
+                        if (this.FindName("FanAn_MenuItem_Apply") is MenuItem miApply) miApply.IsEnabled = false;
                     }
                     catch (Exception)
                     {

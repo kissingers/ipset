@@ -101,7 +101,7 @@ namespace myipset
             catch { }
         }
 
-        private bool _suppressDelayTextChanged = false;
+        private readonly bool _suppressDelayTextChanged = false;
         private string _lastIpText;
 
         private void TextBoxDelay_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
@@ -120,8 +120,7 @@ namespace myipset
                     TextBoxDelay.Text = "5";
                     return;
                 }
-                IPAddress ip;
-                if (!IPAddress.TryParse(txt, out ip))
+                if (!IPAddress.TryParse(txt, out IPAddress ip))
                 {
                     TextBoxDelay.Text = "5";
                     return;
@@ -269,8 +268,7 @@ namespace myipset
                 int interDelay = 5;
                 try
                 {
-                    int userDelay;
-                    if (int.TryParse(TextBoxDelay.Text, out userDelay) && userDelay > 0)
+                    if (int.TryParse(TextBoxDelay.Text, out int userDelay) && userDelay > 0)
                         interDelay = userDelay;
                 }
                 catch { }
@@ -288,7 +286,7 @@ namespace myipset
                         try { await Task.Delay((int)waitMs, _cts.Token); } catch (TaskCanceledException) { break; }
                     }
                     // 启动Ping任务（PingAndUpdateUI内部控制并发）
-                    pingTasks.Add(PingAndUpdateUI(targetIp, i, sameNetwork, _cts.Token, semaphore));
+                    pingTasks.Add(PingAndUpdateUI(targetIp, i,_cts.Token, semaphore));
                 }
                 await Task.WhenAll(pingTasks);
 
@@ -302,8 +300,7 @@ namespace myipset
                         {
                             if (entry.Key.StartsWith(prefix + "."))
                             {
-                                int lastOctet;
-                                if (!int.TryParse(entry.Key.Split('.')[3], out lastOctet)) continue;
+                                if (!int.TryParse(entry.Key.Split('.')[3], out int lastOctet)) continue;
                                 if (lastOctet < 0 || lastOctet >= PingResults.Count) continue;
                                 var pr = PingResults[lastOctet];
                                 // entry.Value already formatted mac
@@ -338,7 +335,7 @@ namespace myipset
             }
         }
 
-        private async Task PingAndUpdateUI(string targetIp, int idx, bool isSameSubnet, CancellationToken token, SemaphoreSlim semaphore)
+        private async Task PingAndUpdateUI(string targetIp, int idx, CancellationToken token, SemaphoreSlim semaphore)
         {
             await semaphore.WaitAsync(token);
             try
@@ -359,7 +356,7 @@ namespace myipset
                 catch (TaskCanceledException) { return; }
 
                 // 异步更新UI，避免阻塞后台线程
-                Dispatcher.BeginInvoke(new Action(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     if (idx >= PingResults.Count) return;
                     var item = PingResults[idx];
@@ -371,7 +368,7 @@ namespace myipset
                         item.Color = new SolidColorBrush(rt < 10 ? Colors.Lime : rt < 100 ? Colors.Yellow : rt < 1000 ? Colors.Orange : Colors.OrangeRed);
                         item.ToolTip = $"{rt} ms";
                     }
-                }), DispatcherPriority.Background);
+                }, DispatcherPriority.Background);
             }
             finally { semaphore.Release(); }
         }
