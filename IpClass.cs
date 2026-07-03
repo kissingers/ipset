@@ -33,6 +33,8 @@ namespace myipset
         public static Dictionary<string, NetConfig> netConfigDict = null;
         public static string[] lastArray = new string[9];
         public static string configfile = "";
+        // 标记应用是否以管理员权限运行
+        public static bool IsElevated = false;
     }
 
     public class NetConfig

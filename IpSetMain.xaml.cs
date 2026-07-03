@@ -40,6 +40,9 @@ namespace ipset
 
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            // 根据启动时的权限状态调整界面（必须在UI线程执行）
+            ApplyElevationState();
+
             // 在后台线程执行耗时的初始化操作
             Task.Run(() => InitializeNetworkInfoAsync());
         }
@@ -327,7 +330,8 @@ namespace ipset
 
                 IpClass.NicName = adapter.Name;                 //如果匹配先保存网卡名字和描述到ip临时表
                 IpClass.NicDescript = adapter.Description;
-                this.Title = "修改器  " + IpClass.NicDescript;
+                // 显示网卡描述并在非管理员运行时追加说明
+                this.Title = "修改器  " + IpClass.NicDescript + (myipset.IpClass.IsElevated ? "" : " （已禁用部分按钮，完整功能请用管理员身份运行）");
 
                 TextBox_MAC.Text = adapter.GetPhysicalAddress().ToString();
                 TextBox_MTU.Text = ip.GetIPv4Properties().Mtu.ToString();
@@ -782,22 +786,68 @@ namespace ipset
             }
 
             if (IpClass.Use2Ip)
-            {
-                CheckBox_Enable2IP.IsChecked = true;
-                TextBox_IP2.Visibility = Visibility.Visible;
-                TextBox_Mask2.Visibility = Visibility.Visible;
-                Lable_IP2.Visibility = Visibility.Visible;
-                Lable_Mask2.Visibility = Visibility.Visible;
+                {
+                    CheckBox_Enable2IP.IsChecked = true;
+                    TextBox_IP2.Visibility = Visibility.Visible;
+                    TextBox_Mask2.Visibility = Visibility.Visible;
+                    Lable_IP2.Visibility = Visibility.Visible;
+                    Lable_Mask2.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    CheckBox_Enable2IP.IsChecked = false;
+                    TextBox_IP2.Visibility = Visibility.Hidden;
+                    TextBox_Mask2.Visibility = Visibility.Hidden;
+                    Lable_IP2.Visibility = Visibility.Hidden;
+                    Lable_Mask2.Visibility = Visibility.Hidden;
+                }
             }
-            else
+
+            // 根据进程权限调整界面，限制无管理员权限下的修改操作
+            private void ApplyElevationState()
             {
-                CheckBox_Enable2IP.IsChecked = false;
-                TextBox_IP2.Visibility = Visibility.Hidden;
-                TextBox_Mask2.Visibility = Visibility.Hidden;
-                Lable_IP2.Visibility = Visibility.Hidden;
-                Lable_Mask2.Visibility = Visibility.Hidden;
+                if (!myipset.IpClass.IsElevated)
+                {
+                    AddMessage("当前未以管理员权限运行，已禁用修改操作。若需修改请以管理员身份重新启动。\n");
+
+                    // 使用 FindName 动态查找控件，避免对未定义字段的直接引用导致编译错误
+                    try
+                    {
+                        var applyBtn = this.FindName("Botton_ApplyConfig") as Button;
+                        if (applyBtn != null) applyBtn.IsEnabled = false;
+
+                        var turnBtn = this.FindName("Button_TurnCardOnOff") as Button;
+                        if (turnBtn != null) turnBtn.IsEnabled = false;
+
+                        var changeNameBtn = this.FindName("Button_ChangeCardName") as Button;
+                        if (changeNameBtn != null) changeNameBtn.IsEnabled = false;
+
+                        var randMacBtn = this.FindName("Botton_RandomMAC") as Button;
+                        if (randMacBtn != null) randMacBtn.IsEnabled = false;
+
+                        var manualMacBtn = this.FindName("Botton_ManualMAC") as Button;
+                        if (manualMacBtn != null) manualMacBtn.IsEnabled = false;
+
+                        var defaultMacBtn = this.FindName("Botton_DefaultMAC") as Button;
+                        if (defaultMacBtn != null) defaultMacBtn.IsEnabled = false;
+
+                        var manualMtuBtn = this.FindName("Botton_ManualMTU") as Button;
+                        if (manualMtuBtn != null) manualMtuBtn.IsEnabled = false;
+
+                        var defaultMtuBtn = this.FindName("Botton_DefaultMTU") as Button;
+                        if (defaultMtuBtn != null) defaultMtuBtn.IsEnabled = false;
+
+
+                        // 菜单项，如存在则禁用
+                        var miApply = this.FindName("FanAn_MenuItem_Apply") as MenuItem;
+                        if (miApply != null) miApply.IsEnabled = false;
+                    }
+                    catch (Exception)
+                    {
+                        // 忽略运行时查找异常
+                    }
+                }
             }
-        }
 
         private void RunNetshCommand(string command)
         {
