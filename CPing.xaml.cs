@@ -52,7 +52,6 @@ namespace myipset
                 if (string.IsNullOrEmpty(_lastIpText) || !_lastIpText.Equals(current))
                 {
                     // IP changed -> reset user edit flag so default can be applied
-                    _delayUserEdited = false;
                     UpdateDelayTextBox();
                     _lastIpText = current;
                 }
@@ -69,7 +68,6 @@ namespace myipset
                     var current = TextBoxCping.Text?.Trim();
                     if (string.IsNullOrEmpty(_lastIpText) || !_lastIpText.Equals(current))
                     {
-                        _delayUserEdited = false;
                         UpdateDelayTextBox();
                         _lastIpText = current;
                     }
@@ -94,7 +92,6 @@ namespace myipset
                         var current = TextBoxCping.Text?.Trim();
                         if (string.IsNullOrEmpty(_lastIpText) || !_lastIpText.Equals(current))
                         {
-                            _delayUserEdited = false;
                             UpdateDelayTextBox();
                             _lastIpText = current;
                         }
@@ -104,14 +101,12 @@ namespace myipset
             catch { }
         }
 
-        private bool _delayUserEdited = false;
         private bool _suppressDelayTextChanged = false;
         private string _lastIpText;
 
         private void TextBoxDelay_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
         {
             if (_suppressDelayTextChanged) return;
-            _delayUserEdited = true;
         }
 
         // Update TextBoxDelay to show default inter-delay according to current TextBoxCping value

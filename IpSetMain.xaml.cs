@@ -249,14 +249,12 @@ namespace ipset
 
                     // IP 和 DNS 信息需要关联 Win32_NetworkAdapterConfiguration 通过 MAC 地址或 InterfaceIndex 来查询结果
                     string currentMac = mo["MACAddress"]?.ToString();
-                    bool hasIpInfo = false;
                     if (!string.IsNullOrEmpty(currentMac))
                     {
                         foreach (ManagementObject ipMo in ipConfigList)
                         {
                             if (ipMo["MACAddress"]?.ToString() == currentMac)
                             {
-                                hasIpInfo = true;
                                 // 判断是否有 IP (IPEnabled)
                                 if (ipMo["IPEnabled"] != null && (bool)ipMo["IPEnabled"])
                                 {
