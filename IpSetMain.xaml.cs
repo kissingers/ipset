@@ -813,32 +813,67 @@ namespace ipset
                     // 使用 FindName 动态查找控件，避免对未定义字段的直接引用导致编译错误
                     try
                     {
+                        // 需要禁用但要保留默认颜色的按钮（网卡启用/停用和 CPing）不在此处改变颜色
                         var applyBtn = this.FindName("Botton_ApplyConfig") as Button;
-                        if (applyBtn != null) applyBtn.IsEnabled = false;
+                        if (applyBtn != null)
+                        {
+                            applyBtn.IsEnabled = false;
+                            applyBtn.Opacity = 0.5; // 半透明表示因权限被禁用
+                        }
 
                         var turnBtn = this.FindName("Button_TurnCardOnOff") as Button;
-                        if (turnBtn != null) turnBtn.IsEnabled = false;
+                        if (turnBtn != null) turnBtn.IsEnabled = false; // 网卡启用/停用保留默认外观
 
                         var changeNameBtn = this.FindName("Button_ChangeCardName") as Button;
-                        if (changeNameBtn != null) changeNameBtn.IsEnabled = false;
+                        if (changeNameBtn != null)
+                        {
+                            changeNameBtn.IsEnabled = false;
+                            changeNameBtn.Opacity = 0.5;
+                        }
 
                         var randMacBtn = this.FindName("Botton_RandomMAC") as Button;
-                        if (randMacBtn != null) randMacBtn.IsEnabled = false;
+                        if (randMacBtn != null)
+                        {
+                            randMacBtn.IsEnabled = false;
+                            randMacBtn.Opacity = 0.5;
+                        }
 
                         var manualMacBtn = this.FindName("Botton_ManualMAC") as Button;
-                        if (manualMacBtn != null) manualMacBtn.IsEnabled = false;
+                        if (manualMacBtn != null)
+                        {
+                            manualMacBtn.IsEnabled = false;
+                            manualMacBtn.Opacity = 0.5;
+                        }
 
                         var defaultMacBtn = this.FindName("Botton_DefaultMAC") as Button;
-                        if (defaultMacBtn != null) defaultMacBtn.IsEnabled = false;
+                        if (defaultMacBtn != null)
+                        {
+                            defaultMacBtn.IsEnabled = false;
+                            defaultMacBtn.Opacity = 0.5;
+                        }
 
                         var manualMtuBtn = this.FindName("Botton_ManualMTU") as Button;
-                        if (manualMtuBtn != null) manualMtuBtn.IsEnabled = false;
+                        if (manualMtuBtn != null)
+                        {
+                            manualMtuBtn.IsEnabled = false;
+                            manualMtuBtn.Opacity = 0.5;
+                        }
 
                         var defaultMtuBtn = this.FindName("Botton_DefaultMTU") as Button;
-                        if (defaultMtuBtn != null) defaultMtuBtn.IsEnabled = false;
+                        if (defaultMtuBtn != null)
+                        {
+                            defaultMtuBtn.IsEnabled = false;
+                            defaultMtuBtn.Opacity = 0.5;
+                        }
 
+                        var saveFanganBtn = this.FindName("Botton_SaveFangAn") as Button;
+                        if (saveFanganBtn != null)
+                        {
+                            // 保存方案无需管理员权限，保持可用，无需改变颜色
+                            saveFanganBtn.IsEnabled = true;
+                        }
 
-                        // 菜单项，如存在则禁用
+                        // 菜单项，如存在则禁用“应用”项
                         var miApply = this.FindName("FanAn_MenuItem_Apply") as MenuItem;
                         if (miApply != null) miApply.IsEnabled = false;
                     }
@@ -1380,9 +1415,19 @@ namespace ipset
 
         private async void Botton_ApplyConfig_Click(object sender, RoutedEventArgs e)
         {
-            // 应用配置期间禁用“应用”和“刷新”按钮，防止重复操作
+            // 保存原始视觉状态以便恢复
+            double originalApplyOpacity = Botton_ApplyConfig.Opacity;
+            double originalRefreshOpacity = Botton_RefreshConfig.Opacity;
+
+            var originalApplyBackground = Botton_ApplyConfig.Background;
+            var originalRefreshBackground = Botton_RefreshConfig.Background;
+
+            // 应用配置期间禁用“应用”和“刷新”按钮，改变为相同色调（半透明）以示处理中
             Botton_ApplyConfig.IsEnabled = false;
             Botton_RefreshConfig.IsEnabled = false;
+            Botton_ApplyConfig.Opacity = 0.5;
+            Botton_RefreshConfig.Opacity = 0.5;
+
             try
             {
                 // 在后台线程执行修改网卡操作，避免 UI 卡顿
@@ -1395,9 +1440,16 @@ namespace ipset
             }
             finally
             {
-                // 恢复按钮可用性
+                // 恢复原始视觉状态和可用性
                 Botton_ApplyConfig.IsEnabled = true;
                 Botton_RefreshConfig.IsEnabled = true;
+
+                Botton_ApplyConfig.Opacity = originalApplyOpacity;
+                Botton_RefreshConfig.Opacity = originalRefreshOpacity;
+
+                // 恢复背景（如有被改变）
+                try { Botton_ApplyConfig.Background = originalApplyBackground; } catch { }
+                try { Botton_RefreshConfig.Background = originalRefreshBackground; } catch { }
             }
         }
 
