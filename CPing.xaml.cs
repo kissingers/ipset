@@ -103,9 +103,9 @@ namespace myipset
                 int def = 5;
                 if (!string.IsNullOrEmpty(txt) && IPAddress.TryParse(txt, out IPAddress ip))
                 {
-                    var nic = FindSameSubnetInterface(ip);
-                    if (nic != null)
-                        def = nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 200 : 25;
+                    var match = FindSameSubnetInfo(ip);
+                    if (match != null)
+                        def = match.Item1.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 100 : 25;
                 }
                 TextBoxDelay.Text = def.ToString();
                 TextBoxDelay.ToolTip = "扫描延时 毫秒";
@@ -131,21 +131,122 @@ namespace myipset
             }
         }
 
-        private static NetworkInterface FindSameSubnetInterface(IPAddress targetIp)
+        private static Tuple<NetworkInterface, UnicastIPAddressInformation, HashSet<int>> FindSameSubnetInfo(IPAddress targetIp)
         {
+            NetworkInterface upNic = null, downNic = null;
+            UnicastIPAddressInformation upUni = null, downUni = null;
+            var upIndices = new HashSet<int>();
+            var downIndices = new HashSet<int>();
+
             foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
             {
-                foreach (UnicastIPAddressInformation ip in adapter.GetIPProperties().UnicastAddresses)
+                IPInterfaceProperties props = adapter.GetIPProperties();
+                bool isUp = adapter.OperationalStatus == OperationalStatus.Up;
+                foreach (UnicastIPAddressInformation ip in props.UnicastAddresses)
                 {
                     if (ip.Address.AddressFamily == AddressFamily.InterNetwork &&
                         NetValidation.IsInSameSubnet(targetIp, ip.Address, ip.IPv4Mask))
                     {
-                        return adapter;
+                        if (isUp)
+                        {
+                            if (upNic == null) { upNic = adapter; upUni = ip; }
+                            try { upIndices.Add(props.GetIPv4Properties().Index); } catch { }
+                        }
+                        else
+                        {
+                            if (downNic == null) { downNic = adapter; downUni = ip; }
+                            try { downIndices.Add(props.GetIPv4Properties().Index); } catch { }
+                        }
                     }
                 }
             }
+
+            if (upNic != null)
+                return Tuple.Create(upNic, upUni, upIndices);
+            if (downNic != null)
+                return Tuple.Create(downNic, downUni, downIndices);
             return null;
         }
+
+        private static uint IpToUInt32(IPAddress addr)
+        {
+            byte[] b = addr.GetAddressBytes();
+            return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+        }
+
+        private static List<int> BuildScanIndices(
+            string prefix,
+            NetworkInterface matchedNic,
+            UnicastIPAddressInformation matchedUnicast,
+            ObservableCollection<PingResult> results)
+        {
+            var indices = new List<int>(256);
+
+            bool hasSubnet = matchedNic != null && matchedUnicast?.IPv4Mask != null;
+            uint netAddr = 0, bcastAddr = 0;
+            bool skipNetAndBcast = false;
+            var localIps = new HashSet<uint>();
+            string localMac = "";
+
+            if (hasSubnet)
+            {
+                uint maskVal = IpToUInt32(matchedUnicast.IPv4Mask);
+                uint localVal = IpToUInt32(matchedUnicast.Address);
+                uint hostMask = ~maskVal;
+                if (hostMask > 1) // /30 及以上网段才存在传统网络地址与广播地址
+                {
+                    netAddr = localVal & maskVal;
+                    bcastAddr = netAddr | hostMask;
+                    skipNetAndBcast = true;
+                }
+
+                byte[] macBytes = matchedNic.GetPhysicalAddress()?.GetAddressBytes();
+                if (macBytes != null && macBytes.Length == 6)
+                    localMac = BitConverter.ToString(macBytes).Replace('-', ':');
+
+                foreach (var uni in matchedNic.GetIPProperties().UnicastAddresses)
+                {
+                    if (uni.Address != null && uni.Address.AddressFamily == AddressFamily.InterNetwork)
+                        localIps.Add(IpToUInt32(uni.Address));
+                }
+            }
+
+            uint prefixBase = IpToUInt32(IPAddress.Parse(prefix + ".0"));
+            for (int i = 0; i < 256; i++)
+            {
+                uint ipVal = prefixBase | (uint)i;
+                if (localIps.Contains(ipVal))
+                {
+                    results[i].MAC = localMac;
+                    results[i].Color = BrushLime;
+                    results[i].ToolTip = "本机IP";
+                    continue;
+                }
+                if (skipNetAndBcast && (ipVal == netAddr || ipVal == bcastAddr))
+                {
+                    results[i].ToolTip = ipVal == netAddr ? "网络地址（已跳过）" : "广播地址（已跳过）";
+                    continue;
+                }
+                indices.Add(i);
+            }
+
+            // Fisher-Yates 洗牌乱序，避免连续递增扫描触发防火墙/交换机特征拦截
+            var rng = new Random();
+            for (int i = indices.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                int tmp = indices[i];
+                indices[i] = indices[j];
+                indices[j] = tmp;
+            }
+            return indices;
+        }
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        private static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        private static extern uint timeEndPeriod(uint uPeriod);
 
         private async void ButtonStartPing_Click(object sender, RoutedEventArgs e)
         {
@@ -175,7 +276,10 @@ namespace myipset
             ItemsControlCping.ItemsSource = results;
             DataGridMAC.ItemsSource = null;
 
-            var matchedNic = FindSameSubnetInterface(baseIp);
+            var matchInfo = FindSameSubnetInfo(baseIp);
+            NetworkInterface matchedNic = matchInfo?.Item1;
+            UnicastIPAddressInformation matchedUnicast = matchInfo?.Item2;
+            HashSet<int> targetIfIndices = matchInfo?.Item3;
             bool sameNetwork = matchedNic != null;
 
             TextBoxCping.Background = sameNetwork ? Brushes.LightGreen : Brushes.LightSalmon;
@@ -184,54 +288,74 @@ namespace myipset
             ButtonSaveMac.IsEnabled = false;
             TextBoxDelay.IsEnabled = false;
 
-            const int maxConcurrency = 64;
+            int interDelay = int.TryParse(TextBoxDelay.Text, out int userDelay) && userDelay > 0 ? userDelay : 5;
+            // 按超时(1600ms)/间隔动态预留足够并发槽，避免发包循环因等待离线超时而被迫拖慢
+            int maxConcurrency = Math.Max(64, Math.Min(256, 2000 / Math.Max(1, interDelay)));
             var semaphore = new SemaphoreSlim(maxConcurrency);
             var pingTasks = new List<Task>(256);
+            bool timerBoosted = timeBeginPeriod(1) == 0;
 
             try
             {
-                int interDelay = int.TryParse(TextBoxDelay.Text, out int userDelay) && userDelay > 0 ? userDelay : 5;
-                var sw = Stopwatch.StartNew();
-                for (int i = 0; i < 256; i++)
+                List<int> scanIndices = BuildScanIndices(prefix, matchedNic, matchedUnicast, results);
+
+                // 先吸收本机已有同网段 ARP 缓存，防止长时间扫描过程中早期缓存老化丢失
+                if (sameNetwork)
+                    MergeArpEntries(prefix, targetIfIndices, results);
+
+                // 相对间隔均匀发包 + ±20% 随机抖动，彻底避免绝对追赶造成的脉冲攒批突发
+                var jitterRng = new Random();
+                int jitterSpan = Math.Max(0, interDelay / 5);
+                var arpWatch = Stopwatch.StartNew();
+
+                for (int k = 0; k < scanIndices.Count; k++)
                 {
                     if (token.IsCancellationRequested) break;
-                    long waitMs = (long)i * interDelay - sw.ElapsedMilliseconds;
-                    // Windows 时钟分辨率约 15.6ms，累计达 15ms 再延迟避免 5ms 退化成 15.6ms/次
-                    if (waitMs >= 15)
+                    // 先获取并发槽再发包并等待，确保即使槽位打满后也不会出现“成批同时放行”的脉冲突发
+                    await semaphore.WaitAsync(token);
+                    int idx = scanIndices[k];
+                    pingTasks.Add(PingAndUpdateUI($"{prefix}.{idx}", idx, results, token, semaphore));
+
+                    // 扫描期间每 2 秒增量采集一次 ARP，防止长耗时（如无线200ms间隔）扫描结束前早期 ARP 缓存已老化过期
+                    if (sameNetwork && arpWatch.ElapsedMilliseconds >= 2000)
                     {
-                        try { await Task.Delay((int)Math.Min(waitMs, int.MaxValue), token); }
+                        MergeArpEntries(prefix, targetIfIndices, results);
+                        arpWatch.Restart();
+                    }
+
+                    if (k < scanIndices.Count - 1)
+                    {
+                        int delay = jitterSpan > 0
+                            ? Math.Max(1, interDelay + jitterRng.Next(-jitterSpan, jitterSpan + 1))
+                            : interDelay;
+                        try { await Task.Delay(delay, token); }
                         catch (TaskCanceledException) { break; }
                     }
-                    pingTasks.Add(PingAndUpdateUI($"{prefix}.{i}", i, results, token, semaphore));
                 }
                 await Task.WhenAll(pingTasks);
 
                 if (sameNetwork && !token.IsCancellationRequested)
                 {
-                    int targetIfIndex = -1;
-                    try { targetIfIndex = matchedNic.GetIPProperties().GetIPv4Properties().Index; } catch { }
-
-                    var arpEntries = GetArpTableEntries(targetIfIndex);
-                    foreach (var entry in arpEntries)
+                    MergeArpEntries(prefix, targetIfIndices, results);
+                    foreach (var pr in results)
                     {
-                        if (entry.Key.StartsWith(prefix + ".", StringComparison.Ordinal))
+                        if (!string.IsNullOrEmpty(pr.MAC) && pr.Color == BackColor)
                         {
-                            if (!int.TryParse(entry.Key.Split('.')[3], out int lastOctet)) continue;
-                            if (lastOctet < 0 || lastOctet >= results.Count) continue;
-                            var pr = results[lastOctet];
-                            pr.MAC = entry.Value;
-                            if (pr.Color == BackColor)
-                            {
-                                pr.Color = Brushes.Fuchsia;
-                                pr.ToolTip = "ping不通但可获取MAC地址";
-                            }
+                            pr.Color = Brushes.Fuchsia;
+                            pr.ToolTip = "ping不通但可获取MAC地址";
                         }
                     }
                 }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { MessageBox.Show($"扫描异常: {ex.Message}"); }
-            finally { semaphore.Dispose(); }
+            finally
+            {
+                try { await Task.WhenAll(pingTasks); } catch { }
+                if (timerBoosted)
+                    timeEndPeriod(1);
+                semaphore.Dispose();
+            }
 
             if (!token.IsCancellationRequested)
             {
@@ -248,7 +372,6 @@ namespace myipset
 
         private async Task PingAndUpdateUI(string targetIp, int idx, ObservableCollection<PingResult> results, CancellationToken token, SemaphoreSlim semaphore)
         {
-            await semaphore.WaitAsync(token);
             try
             {
                 if (token.IsCancellationRequested || idx < 0 || idx >= results.Count)
@@ -282,51 +405,87 @@ namespace myipset
             finally { semaphore.Release(); }
         }
 
+        private void MergeArpEntries(string prefix, HashSet<int> targetIfIndices, ObservableCollection<PingResult> results)
+        {
+            var arpEntries = GetArpTableEntries(targetIfIndices);
+            foreach (var entry in arpEntries)
+            {
+                if (!entry.Key.StartsWith(prefix + ".", StringComparison.Ordinal))
+                    continue;
+                if (!int.TryParse(entry.Key.Split('.')[3], out int lastOctet))
+                    continue;
+                if (lastOctet < 0 || lastOctet >= results.Count)
+                    continue;
+
+                results[lastOctet].MAC = entry.Value;
+            }
+        }
+
         [DllImport("iphlpapi.dll", ExactSpelling = true)]
         private static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
 
-        private static Dictionary<string, string> GetArpTableEntries(int targetIfIndex)
+        private static Dictionary<string, string> GetArpTableEntries(HashSet<int> targetIfIndices)
         {
-            var entries = new Dictionary<string, string>();
+            var preferred = new Dictionary<string, string>();
+            var fallback = new Dictionary<string, string>();
             int size = 0;
             GetIpNetTable(IntPtr.Zero, ref size, false);
-            if (size <= 0) return entries;
+            if (size <= 0) return preferred;
 
-            IntPtr buffer = Marshal.AllocHGlobal(size);
-            try
+            bool filterByIf = targetIfIndices != null && targetIfIndices.Count > 0;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (GetIpNetTable(buffer, ref size, false) != 0)
-                    return entries;
-
-                int count = Marshal.ReadInt32(buffer);
-                const int rowSize = 24; // sizeof(MIB_IPNETROW): dwIndex(4)+dwPhysAddrLen(4)+bPhysAddr(8)+dwAddr(4)+dwType(4)
-                for (int i = 0; i < count; i++)
+                IntPtr buffer = Marshal.AllocHGlobal(size);
+                try
                 {
-                    IntPtr rowPtr = IntPtr.Add(buffer, 4 + i * rowSize);
-                    int ifIndex = Marshal.ReadInt32(rowPtr, 0);
-                    int physLen = Marshal.ReadInt32(rowPtr, 4);
-                    int dwType = Marshal.ReadInt32(rowPtr, 20);
-                    if (dwType == 2 || physLen != 6) continue; // 跳过 INVALID(2) 与非 6 字节 MAC
-                    if (targetIfIndex >= 0 && ifIndex != targetIfIndex) continue;
-
-                    byte[] macBytes = new byte[6];
-                    Marshal.Copy(IntPtr.Add(rowPtr, 8), macBytes, 0, 6);
-                    string mac = BitConverter.ToString(macBytes).Replace('-', ':');
-                    if (mac == "FF:FF:FF:FF:FF:FF" || mac == "00:00:00:00:00:00")
+                    int ret = GetIpNetTable(buffer, ref size, false);
+                    if (ret == 122) // ERROR_INSUFFICIENT_BUFFER
+                    {
+                        size += 512;
                         continue;
+                    }
+                    if (ret != 0)
+                        return preferred;
 
-                    byte[] ipBytes = new byte[4];
-                    Marshal.Copy(IntPtr.Add(rowPtr, 16), ipBytes, 0, 4);
-                    string ip = new IPAddress(ipBytes).ToString();
-                    entries[ip] = mac;
+                    int count = Marshal.ReadInt32(buffer);
+                    const int rowSize = 24; // sizeof(MIB_IPNETROW): dwIndex(4)+dwPhysAddrLen(4)+bPhysAddr(8)+dwAddr(4)+dwType(4)
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr rowPtr = IntPtr.Add(buffer, 4 + i * rowSize);
+                        int ifIndex = Marshal.ReadInt32(rowPtr, 0);
+                        int physLen = Marshal.ReadInt32(rowPtr, 4);
+                        if (physLen != 6) continue; // 跳过非 6 字节 MAC（含未解析条目）
+
+                        byte[] macBytes = new byte[6];
+                        Marshal.Copy(IntPtr.Add(rowPtr, 8), macBytes, 0, 6);
+                        string mac = BitConverter.ToString(macBytes).Replace('-', ':');
+                        if (mac == "FF:FF:FF:FF:FF:FF" || mac == "00:00:00:00:00:00")
+                            continue;
+
+                        byte[] ipBytes = new byte[4];
+                        Marshal.Copy(IntPtr.Add(rowPtr, 16), ipBytes, 0, 4);
+                        string ip = new IPAddress(ipBytes).ToString();
+
+                        if (!filterByIf || targetIfIndices.Contains(ifIndex))
+                            preferred[ip] = mac;
+                        else if (!fallback.ContainsKey(ip))
+                            fallback[ip] = mac;
+                    }
+                    break;
+                }
+                catch { break; }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
                 }
             }
-            catch { }
-            finally
+
+            foreach (var kv in fallback)
             {
-                Marshal.FreeHGlobal(buffer);
+                if (!preferred.ContainsKey(kv.Key))
+                    preferred[kv.Key] = kv.Value;
             }
-            return entries;
+            return preferred;
         }
 
         private void ButtonSaveMac_Click(object sender, RoutedEventArgs e)
