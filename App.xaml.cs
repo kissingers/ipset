@@ -15,23 +15,32 @@ namespace ipset
         {
             base.OnStartup(e);
 
-            bool isAdmin = IsRunningAsAdmin();
+            bool isAdmin = false;
+            try
+            {
+                var identity = WindowsIdentity.GetCurrent();
+                isAdmin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { }
+
             if (!isAdmin)
             {
                 // 直接尝试以管理员权限重新启动（会触发 UAC），不显示显式提示
                 try
                 {
-                    var exe = Assembly.GetEntryAssembly().Location;
-                    var psi = new ProcessStartInfo
+                    var exe = Assembly.GetEntryAssembly()?.Location;
+                    if (!string.IsNullOrEmpty(exe))
                     {
-                        FileName = exe,
-                        UseShellExecute = true,
-                        Verb = "runas"
-                    };
-                    Process.Start(psi);
-                    // 启动新的提升进程后退出当前进程
-                    Application.Current.Shutdown();
-                    return;
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = exe,
+                            UseShellExecute = true,
+                            Verb = "runas"
+                        });
+                        // 启动新的提升进程后退出当前进程
+                        Application.Current.Shutdown();
+                        return;
+                    }
                 }
                 catch (Exception)
                 {
@@ -43,20 +52,6 @@ namespace ipset
 
             // 当前已是管理员
             myipset.IpClass.IsElevated = true;
-        }
-
-        private bool IsRunningAsAdmin()
-        {
-            try
-            {
-                var identity = WindowsIdentity.GetCurrent();
-                var principal = new WindowsPrincipal(identity);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-            catch
-            {
-                return false;
-            }
         }
     }
 }

@@ -1,40 +1,122 @@
-﻿using System;
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace myipset
 {
     public static class IpClass
     {
-        public static List<string[]> HistoryRecords = new List<string[]>();
-        public static int HistoryCurrentIndex = 0;
-
-        public static bool ShowVirtualCard = false;
-        public static bool UseDhcp = false;
-        public static bool Use2Ip = false;
-        public static bool lastUseDhcp = true;
-        public static bool lastUse2Ip = true;
-        public static bool IpCheckOk = true;
-        public static bool NiceEnable = true;
-        public static bool NicConnect = true;
-        public static bool PShellOk = false;
-        public static bool? PShellChecked = null; // 缓存PowerShell检查结果，避免重复检查
-
-        public static string NicName = "";
-        public static string NicDefaultName = "";
-        public static string NicDescript = "";
-        public static string setip1 = "";
-        public static string setmask1 = "";
-        public static string setgw = "";
-        public static string setdns1 = "";
-        public static string setdns2 = "";
-        public static string setip2 = "";
-        public static string setmask2 = "";
-        public static Dictionary<string, NetConfig> netConfigDict = null;
-        public static string[] lastArray = new string[9];
-        public static string configfile = "";
         // 标记应用是否以管理员权限运行
         public static bool IsElevated = false;
+    }
+
+    public static class NetValidation
+    {
+        public static bool IsValidIPv4(string ip, bool checkFirstOctet = false)
+        {
+            if (string.IsNullOrWhiteSpace(ip))
+                return false;
+            if (!IPAddress.TryParse(ip.Trim(), out IPAddress address) || address.AddressFamily != AddressFamily.InterNetwork)
+                return false;
+            if (checkFirstOctet)
+            {
+                byte first = address.GetAddressBytes()[0];
+                if (first < 1 || first > 223)
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool IsValidMask(string mask)
+        {
+            if (string.IsNullOrWhiteSpace(mask))
+                return false;
+            if (!IPAddress.TryParse(mask.Trim(), out IPAddress subnet) || subnet.AddressFamily != AddressFamily.InterNetwork)
+                return false;
+            byte[] bytes = subnet.GetAddressBytes();
+            uint maskValue = ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
+            if (maskValue == 0)
+                return false;
+            // 连续高位1后全为0等价于 (~maskValue + 1) 是2的幂
+            uint inverted = ~maskValue;
+            return (inverted & (inverted + 1)) == 0;
+        }
+
+        public static string GetNetSegment(string ipAddress, string subnetMask)
+        {
+            byte[] ip = IPAddress.Parse(ipAddress.Trim()).GetAddressBytes();
+            byte[] sub = IPAddress.Parse(subnetMask.Trim()).GetAddressBytes();
+            for (int i = 0; i < ip.Length; i++)
+            {
+                ip[i] = (byte)(ip[i] & sub[i]);
+            }
+            return new IPAddress(ip).ToString();
+        }
+
+        public static bool IsInSameSubnet(IPAddress address, IPAddress subnetAddress, IPAddress subnetMask)
+        {
+            if (address == null || subnetAddress == null || subnetMask == null)
+                return false;
+            byte[] a = address.GetAddressBytes();
+            byte[] s = subnetAddress.GetAddressBytes();
+            byte[] m = subnetMask.GetAddressBytes();
+            if (a.Length != s.Length || a.Length != m.Length)
+                return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                if ((a[i] & m[i]) != (s[i] & m[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        public static string ValidateSchemeInputs(
+            string ip1, string mask1, string gateway,
+            string dns1, string dns2,
+            bool enable2Ip, string ip2, string mask2,
+            bool checkFirstOctet = true)
+        {
+            if (!IsValidIPv4(ip1, checkFirstOctet))
+                return "无效的IP地址 (IP1): " + ip1;
+            if (!IsValidMask(mask1))
+                return "无效的网络掩码 (Mask1): " + mask1;
+            if (!string.IsNullOrWhiteSpace(gateway) && !IsValidIPv4(gateway, checkFirstOctet))
+                return "无效的网关IP地址: " + gateway;
+            if (!string.IsNullOrWhiteSpace(dns1) && !IsValidIPv4(dns1, checkFirstOctet))
+                return "无效的DNS地址 (DNS1): " + dns1;
+
+            if (!string.IsNullOrWhiteSpace(dns2))
+            {
+                if (string.IsNullOrWhiteSpace(dns1))
+                    return "设置了第二DNS地址，首选DNS地址必须不为空！";
+                if (!IsValidIPv4(dns2, checkFirstOctet))
+                    return "无效的第二DNS地址 (DNS2): " + dns2;
+            }
+
+            if (enable2Ip)
+            {
+                if (!IsValidIPv4(ip2, checkFirstOctet))
+                    return "无效的第二IP地址: " + ip2;
+                if (!IsValidMask(mask2))
+                    return "无效的第二网络掩码: " + mask2;
+                if (string.Equals(ip1.Trim(), ip2.Trim(), System.StringComparison.Ordinal))
+                    return "第一IP与第二IP地址不能相同！";
+            }
+
+            if (!string.IsNullOrWhiteSpace(gateway))
+            {
+                bool sameSubnet = GetNetSegment(ip1, mask1) == GetNetSegment(gateway, mask1);
+                if (!sameSubnet && enable2Ip && !string.IsNullOrWhiteSpace(ip2) && !string.IsNullOrWhiteSpace(mask2))
+                {
+                    sameSubnet = GetNetSegment(ip2, mask2) == GetNetSegment(gateway, mask2);
+                }
+                if (!sameSubnet)
+                    return "无效的网关地址：网关与IP地址不在同一网段！";
+            }
+
+            return null;
+        }
     }
 
     public class NetConfig
@@ -48,11 +130,13 @@ namespace myipset
         public string IP2 = "";           // 第二IP地址
         public string Mask2 = "";         // 第二掩码
 
+        public NetConfig() { }
+
         public NetConfig(string config)
         {
-            char[] sep = { '#' };
-            string[] data = config.Trim().Split(sep);
-
+            if (string.IsNullOrWhiteSpace(config))
+                return;
+            string[] data = config.Trim().Split('#');
             if (data.Length == 8)
             {
                 Name = data[0];
@@ -64,21 +148,11 @@ namespace myipset
                 IP2 = data[6];
                 Mask2 = data[7];
             }
-            Console.WriteLine(data.Length);
         }
 
         public string Writebackfile()
         {
-            StringBuilder strBuilder = new StringBuilder();
-            strBuilder.Append(Name + "#");
-            strBuilder.Append(IP1 + "#");
-            strBuilder.Append(Mask1 + "#");
-            strBuilder.Append(Gateway + "#");
-            strBuilder.Append(DNS1 + "#");
-            strBuilder.Append(DNS2 + "#");
-            strBuilder.Append(IP2 + "#");
-            strBuilder.Append(Mask2 + "|");
-            return strBuilder.ToString();
+            return string.Join("#", Name, IP1, Mask1, Gateway, DNS1, DNS2, IP2, Mask2) + "|";
         }
     }
 }

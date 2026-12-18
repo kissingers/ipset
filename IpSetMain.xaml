@@ -477,6 +477,7 @@
                             <ListBox.ContextMenu>
                                 <ContextMenu>
                                     <MenuItem
+                                        x:Name="FanAn_MenuItem_Apply"
                                         Click="FanAn_MenuItem_Apply_Click"
                                         Header="应用"
                                         UseLayoutRounding="True" />

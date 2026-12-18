@@ -2,20 +2,20 @@
 using myipset;
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Linq;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 
 namespace ipset
@@ -23,38 +23,83 @@ namespace ipset
     /// <summary>
     /// MainWindow.xaml 的交互逻辑
     /// </summary>
-
     public partial class MainWindow : Window
     {
-        private readonly ObservableCollection<string> traceMessage = new ObservableCollection<string>();
-        private readonly List<string> netWorkList = new List<string>();
-        private readonly double aspectRatio = 16.0 / 10.0; // 设置窗口的宽高比为16:10
+        private const double AspectRatio = 16.0 / 10.0;
+        private const int MaxMessageLength = 50000;
+        private static readonly string ConfigFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.cfg");
+        private static readonly string[] PhysicalBusPrefixes = { "PCI\\", "USB\\", "ACPI\\", "IDE\\", "SCSI\\" };
+        private static readonly Regex MacRegex = new Regex(@"^(?!0{12}$)([0-9a-f][02468ace])(?:[0-9a-f]{2}){5}$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Brush BrushGreen = CreateFrozenBrush(Color.FromRgb(0, 128, 0));
+        private static readonly Brush BrushRed = CreateFrozenBrush(Color.FromRgb(128, 0, 0));
+        private static readonly Brush BrushDhcpConnected = CreateFrozenBrush(Color.FromRgb(128, 255, 128));
+        private static readonly Brush BrushDisconnected = CreateFrozenBrush(Color.FromRgb(255, 128, 128));
+        private static readonly Brush BrushWhite = CreateFrozenBrush(Color.FromRgb(255, 255, 255));
+        private static readonly Brush BrushYellow = CreateFrozenBrush(Colors.Yellow);
+
+        private readonly List<string[]> _historyRecords = new List<string[]>();
+        private int _historyCurrentIndex = 0;
+        private Dictionary<string, NetConfig> _netConfigDict = new Dictionary<string, NetConfig>();
+
+        private bool _showVirtualCard = false;
+        private bool _useDhcp = false;
+        private bool _use2Ip = false;
+        private bool _nicEnable = true;
+        private bool _nicConnect = true;
+        private string _nicName = "";
+        private string _nicDefaultName = "";
+        private string _lastNetCardSelection = string.Empty;
+
+        private sealed class ApplyContext
+        {
+            public string NicName;
+            public string AdapterId;
+            public int InterfaceIndex;
+            public bool UseDhcp;
+            public bool Use2Ip;
+            public string IP1 = "";
+            public string Mask1 = "";
+            public string Gateway = "";
+            public string DNS1 = "";
+            public string DNS2 = "";
+            public string IP2 = "";
+            public string Mask2 = "";
+            public bool LastUseDhcp;
+            public bool LastUse2Ip;
+            public string[] LastArray;
+        }
+
+        [DllImport("iphlpapi.dll", ExactSpelling = true)]
+        private static extern int GetUnicastIpAddressTable(ushort family, out IntPtr table);
+
+        [DllImport("iphlpapi.dll", ExactSpelling = true)]
+        private static extern int SetUnicastIpAddressEntry(IntPtr row);
+
+        [DllImport("iphlpapi.dll", ExactSpelling = true)]
+        private static extern void FreeMibTable(IntPtr memory);
+
+        private static Brush CreateFrozenBrush(Color color)
+        {
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
 
         public MainWindow()
         {
             InitializeComponent();
             ReadConfig();
-            // 延迟耗时操作到窗口加载完成后，改善启动速度
             this.Loaded += MainWindow_Loaded;
         }
 
-        private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            // 根据启动时的权限状态调整界面（必须在UI线程执行）
             ApplyElevationState();
-
-            // 在后台线程执行耗时的初始化操作
-            Task.Run(() => InitializeNetworkInfoAsync());
-        }
-
-        private void InitializeNetworkInfoAsync()
-        {
             try
             {
-                ListNetWork();
-                ShowAdapterInfo();
-                // 异步检查PowerShell支持，不阻塞主线程
-                Task.Run(() => IsNetworkPowerShellSupportedAsync());
+                await RefreshNetworkListAsync();
+                await Task.Run(() => ShowAdapterInfo());
             }
             catch (Exception ex)
             {
@@ -62,235 +107,202 @@ namespace ipset
             }
         }
 
-        private async void IsNetworkPowerShellSupportedAsync()
-        {
-            bool result = await Task.Run(() => IsNetworkPowerShellSupported());
-            IpClass.PShellOk = result;
-        }
-
-        public static bool IsNetworkPowerShellSupported()
-        {
-            // 如果已经检查过，直接返回缓存结果
-            if (IpClass.PShellChecked.HasValue)
-                return IpClass.PShellChecked.Value;
-
-            try
-            {
-                // 执行 PowerShell 命令：检查是否能加载 NetTCPIP 模块并调用 Get-NetIPInterface
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = "-Command \"Get-Module -ListAvailable -Name NetTCPIP | Out-Null; if (Get-Command Set-NetIPInterface -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }\"",
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
-
-                using (var process = Process.Start(startInfo))
-                {
-                    process.WaitForExit();
-                    // 缓存检查结果
-                    IpClass.PShellChecked = (process.ExitCode == 0);
-                    return IpClass.PShellChecked.Value;
-                }
-            }
-            catch
-            {
-                IpClass.PShellChecked = false;
-                return false;
-            }
-        }
-
         public void AddMessage(string message)
         {
-            // 如果在非UI线程上调用，需要切回主线程
             if (!TextBox_Message.Dispatcher.CheckAccess())
             {
-                TextBox_Message.Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    TextBox_Message.AppendText(message + Environment.NewLine);
-                    TextBox_Message.ScrollToEnd();
-                }));
+                TextBox_Message.Dispatcher.BeginInvoke(new Action(() => AppendLogLine(message)));
             }
             else
             {
-                TextBox_Message.AppendText(message + Environment.NewLine);
-                TextBox_Message.ScrollToEnd();
+                AppendLogLine(message);
             }
         }
 
-        public void SetColor(Color UsedColor, bool EditEnable)
+        private void AppendLogLine(string message)
         {
-            TextBox_IP1.Background = new SolidColorBrush(UsedColor);
-            TextBox_Mask1.Background = new SolidColorBrush(UsedColor);
-            TextBox_GateWay.Background = new SolidColorBrush(UsedColor);
-            TextBox_DNS1.Background = new SolidColorBrush(UsedColor);
-            TextBox_DNS2.Background = new SolidColorBrush(UsedColor);
-            TextBox_IP2.Background = new SolidColorBrush(UsedColor);
-            TextBox_Mask2.Background = new SolidColorBrush(UsedColor);
-            TextBox_IP1.IsEnabled = EditEnable;
-            TextBox_Mask1.IsEnabled = EditEnable;
-            TextBox_GateWay.IsEnabled = EditEnable;
-            TextBox_DNS1.IsEnabled = EditEnable;
-            TextBox_DNS2.IsEnabled = EditEnable;
-            TextBox_IP2.IsEnabled = EditEnable;
-            TextBox_Mask2.IsEnabled = EditEnable;
-        }
-
-        private static bool IsPhysicalPnpDevice(string pnpId)
-        {
-            // 真实硬件通常以这些总线类型开头,不包含蓝牙 "BTH\\"
-            return pnpId.StartsWith("PCI\\", StringComparison.OrdinalIgnoreCase) ||
-                   pnpId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase) ||
-                   pnpId.StartsWith("ACPI\\", StringComparison.OrdinalIgnoreCase) ||
-                   pnpId.StartsWith("IDE\\", StringComparison.OrdinalIgnoreCase) ||
-                   pnpId.StartsWith("SCSI\\", StringComparison.OrdinalIgnoreCase);
-        }
-
-        // 网卡列表
-        public void ListNetWork()
-        {
-            netWorkList.Clear();
-            var allNics = new HashSet<string>();
-            try
+            if (TextBox_Message.Text.Length > MaxMessageLength)
             {
-                using (var collection = new ManagementObjectSearcher("SELECT * FROM Win32_NetworkAdapter"))
-                {
-                    foreach (ManagementObject mo in collection.Get().Cast<ManagementObject>())
-                    {
-                        string nicName = mo["NetConnectionID"]?.ToString();
-                        if (string.IsNullOrEmpty(nicName))
-                            continue;
-
-
-                        // 如果是物理网卡，或者勾选了显示虚拟网卡，则加到列表内
-                        if (IsPhysicalPnpDevice(mo["PNPDeviceID"]?.ToString() ?? "") || IpClass.ShowVirtualCard)
-                        {
-                            netWorkList.Add(nicName);
-                            //如果网卡是连接的，则选中第一个连接的网卡
-                            if (IpClass.NicDefaultName == "")
-                            {
-                                if (mo["NetConnectionStatus"]?.ToString() == "2")
-                                    IpClass.NicDefaultName = nicName;
-                            }
-                        }
-                    }
-                }
+                int cut = TextBox_Message.Text.IndexOf('\n', TextBox_Message.Text.Length / 2);
+                if (cut > 0)
+                    TextBox_Message.Text = TextBox_Message.Text.Substring(cut + 1);
             }
-            catch { }
-
-            // UI更新需要回到主线程
-            ComboBox_NetCard.Dispatcher.BeginInvoke(new Action(() =>
-            {
-                ComboBox_NetCard.ItemsSource = netWorkList;
-                if (netWorkList != null)
-                {
-                    if (IpClass.NicDefaultName == "")
-                        ComboBox_NetCard.SelectedIndex = 0;
-                    else
-                        ComboBox_NetCard.SelectedItem = IpClass.NicDefaultName;
-                }
-            }));
+            TextBox_Message.AppendText(message + Environment.NewLine);
+            TextBox_Message.ScrollToEnd();
         }
 
-        //显示网卡信息
-        public void ShowAdapterInfo()
+        public void SetColor(Brush background, bool editEnable)
         {
-            AddMessage("主机名字：" + System.Net.Dns.GetHostName());
-            try
+            TextBox_IP1.Background = background;
+            TextBox_Mask1.Background = background;
+            TextBox_GateWay.Background = background;
+            TextBox_DNS1.Background = background;
+            TextBox_DNS2.Background = background;
+            TextBox_IP2.Background = background;
+            TextBox_Mask2.Background = background;
+            TextBox_IP1.IsEnabled = editEnable;
+            TextBox_Mask1.IsEnabled = editEnable;
+            TextBox_GateWay.IsEnabled = editEnable;
+            TextBox_DNS1.IsEnabled = editEnable;
+            TextBox_DNS2.IsEnabled = editEnable;
+            TextBox_IP2.IsEnabled = editEnable;
+            TextBox_Mask2.IsEnabled = editEnable;
+        }
+
+        // 查询网卡列表并刷新下拉框（在后台查询 WMI，在 UI 线程赋值）
+        private async Task RefreshNetworkListAsync()
+        {
+            bool includeVirtual = _showVirtualCard;
+            var result = await Task.Run(() =>
             {
-                // 获取网卡IP 和 DNS，Win32_NetworkAdapterConfiguration 包含 IP/DNS，但没有物理连接状态
-                var ipConfigSearcher = new ManagementObjectSearcher("SELECT * FROM Win32_NetworkAdapterConfiguration");
-                var ipConfigList = ipConfigSearcher.Get();
-
-                // 获取网卡硬件信息 (用于获取 MAC、状态、类型等)
-                var adapterSearcher = new ManagementObjectSearcher("SELECT * FROM Win32_NetworkAdapter");
-                var adapterList = adapterSearcher.Get();
-
-                int index = 0;
-                foreach (ManagementObject mo in adapterList.Cast<ManagementObject>())
+                var list = new List<string>();
+                string firstConnected = "";
+                try
                 {
-
-                    if (mo["NetConnectionID"] == null)  //只处理带有 NetConnectionID 的网卡
-                        continue;
-
-                    index++;
-                    AddMessage($"--------------------第{index}个适配器信息--------------------");
-                    AddMessage("网卡名字：" + mo["NetConnectionID"]?.ToString());  //不用Name,Name和下面Description是一样的
-                    AddMessage("网卡描述：" + mo["Description"]?.ToString());
-                    AddMessage("网卡标识：" + (mo["GUID"]?.ToString() ?? "N/A"));
-                    AddMessage("网卡厂家：" + mo["Manufacturer"]?.ToString() ?? "");
-                    AddMessage("网卡地址：" + (mo["MACAddress"]?.ToString() ?? ""));
-                    if (mo["Speed"] != null)
-                        AddMessage("网卡速度：" + (Convert.ToUInt64(mo["Speed"]) / 1000000) + "MB");
-                    else
-                        AddMessage("网卡速度：N/A");
-                    // 转换 NetConnectionStatus 数字代码为可读文本
-                    string statusText = "未知";
-                    var statusVal = mo["NetConnectionStatus"]?.ToString();
-                    switch (statusVal)
+                    using (var searcher = new ManagementObjectSearcher("SELECT NetConnectionID, PNPDeviceID, NetConnectionStatus FROM Win32_NetworkAdapter"))
+                    using (var collection = searcher.Get())
                     {
-                        case "0": statusText = "断开连接"; break;
-                        case "1": statusText = "连接中"; break;
-                        case "2": statusText = "已连接"; break;
-                        case "3": statusText = "断开连接"; break;
-                        case "4": statusText = "硬件不存在"; break;
-                        case "5": statusText = "硬件禁用"; break;
-                        case "6": statusText = "硬件故障"; break;
-                        case "7": statusText = "媒体断开连接"; break;
-                        case "8": statusText = "进行身份验证"; break;
-                        case "9": statusText = "身份验证成功"; break;
-                        case "10": statusText = "身份验证失败"; break;
-                        case "11": statusText = "地址无效"; break;
-                        case "12": statusText = "所需的凭据"; break;
-                    }
-                    AddMessage("点亮情况：" + statusText);
-
-                    // IP 和 DNS 信息需要关联 Win32_NetworkAdapterConfiguration 通过 MAC 地址或 InterfaceIndex 来查询结果
-                    string currentMac = mo["MACAddress"]?.ToString();
-                    if (!string.IsNullOrEmpty(currentMac))
-                    {
-                        foreach (ManagementObject ipMo in ipConfigList.Cast<ManagementObject>())
+                        foreach (ManagementObject mo in collection.Cast<ManagementObject>())
                         {
-                            if (ipMo["MACAddress"]?.ToString() == currentMac)
+                            using (mo)
                             {
-                                // 判断是否有 IP (IPEnabled)
-                                if (ipMo["IPEnabled"] != null && (bool)ipMo["IPEnabled"])
+                                string nicName = mo["NetConnectionID"]?.ToString();
+                                if (string.IsNullOrEmpty(nicName))
+                                    continue;
+
+                                string pnpId = mo["PNPDeviceID"]?.ToString() ?? "";
+                                bool isPhysical = PhysicalBusPrefixes.Any(p => pnpId.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+                                if (isPhysical || includeVirtual)
                                 {
-                                    // 获取 IP 地址
-                                    string[] ipAddresses = (string[])ipMo["IPAddress"];
-                                    if (ipAddresses != null)
-                                    {
-                                        foreach (string ipStr in ipAddresses)
-                                        {
-                                            // 简单判断 IPv4/IPv6
-                                            if (ipStr.Contains(".")) // 简单的 IPv4 判断
-                                                AddMessage("IPV4地址：" + ipStr);
-                                            else if (ipStr.Contains(":"))
-                                                AddMessage("IPV6地址：" + ipStr);
-                                        }
-                                    }
-
-                                    // 获取 DNS和DHCP信息
-                                    string[] dnsServers = (string[])ipMo["DNSServerSearchOrder"];
-                                    if (dnsServers != null)
-                                    {
-                                        foreach (string dns in dnsServers)
-                                        {
-                                            if (dns.Contains("."))
-                                                AddMessage("IPV4域名：" + dns);
-                                            else if (dns.Contains(":"))
-                                                AddMessage("IPV6域名：" + dns);
-                                        }
-                                    }
-
-                                    if (ipMo["DHCPEnabled"] != null)
-                                        AddMessage("自动获取：" + ipMo["DHCPEnabled"].ToString());
+                                    list.Add(nicName);
+                                    if (firstConnected == "" && mo["NetConnectionStatus"]?.ToString() == "2")
+                                        firstConnected = nicName;
                                 }
                             }
                         }
                     }
+                }
+                catch { }
+                return Tuple.Create(list, firstConnected);
+            });
+
+            var nicList = result.Item1;
+            var firstConnectedNic = result.Item2;
+            ComboBox_NetCard.ItemsSource = nicList;
+            if (nicList.Count == 0)
+            {
+                _nicDefaultName = "";
+                _lastNetCardSelection = "";
+                return;
+            }
+
+            if (string.IsNullOrEmpty(_nicDefaultName) || !nicList.Contains(_nicDefaultName))
+                _nicDefaultName = !string.IsNullOrEmpty(firstConnectedNic) ? firstConnectedNic : nicList[0];
+
+            // 强制触发同步选中以刷新界面
+            _lastNetCardSelection = "";
+            ComboBox_NetCard.SelectedItem = _nicDefaultName;
+        }
+
+        // 显示所有网卡硬件及 IP 信息
+        public void ShowAdapterInfo()
+        {
+            AddMessage("主机名字：" + Dns.GetHostName());
+            try
+            {
+                using (var ipConfigSearcher = new ManagementObjectSearcher("SELECT InterfaceIndex, MACAddress, IPEnabled, IPAddress, DNSServerSearchOrder, DHCPEnabled FROM Win32_NetworkAdapterConfiguration"))
+                using (var ipConfigList = ipConfigSearcher.Get())
+                using (var adapterSearcher = new ManagementObjectSearcher("SELECT NetConnectionID, Description, GUID, Manufacturer, MACAddress, Speed, NetConnectionStatus, InterfaceIndex FROM Win32_NetworkAdapter"))
+                using (var adapterList = adapterSearcher.Get())
+                {
+                    var configByIndex = new Dictionary<string, ManagementObject>();
+                    var configByMac = new Dictionary<string, ManagementObject>();
+                    var allConfigs = new List<ManagementObject>();
+
+                    foreach (ManagementObject ipMo in ipConfigList.Cast<ManagementObject>())
+                    {
+                        allConfigs.Add(ipMo);
+                        string idxKey = ipMo["InterfaceIndex"]?.ToString();
+                        if (!string.IsNullOrEmpty(idxKey))
+                            configByIndex[idxKey] = ipMo;
+                        string macKey = ipMo["MACAddress"]?.ToString();
+                        if (!string.IsNullOrEmpty(macKey) && !configByMac.ContainsKey(macKey))
+                            configByMac[macKey] = ipMo;
+                    }
+
+                    int index = 0;
+                    foreach (ManagementObject mo in adapterList.Cast<ManagementObject>())
+                    {
+                        using (mo)
+                        {
+                            if (mo["NetConnectionID"] == null)
+                                continue;
+
+                            index++;
+                            AddMessage($"--------------------第{index}个适配器信息--------------------");
+                            AddMessage("网卡名字：" + mo["NetConnectionID"]?.ToString());
+                            AddMessage("网卡描述：" + mo["Description"]?.ToString());
+                            AddMessage("网卡标识：" + (mo["GUID"]?.ToString() ?? "N/A"));
+                            AddMessage("网卡厂家：" + (mo["Manufacturer"]?.ToString() ?? ""));
+                            AddMessage("网卡地址：" + (mo["MACAddress"]?.ToString() ?? ""));
+                            AddMessage(mo["Speed"] != null
+                                ? "网卡速度：" + (Convert.ToUInt64(mo["Speed"]) / 1000000) + "MB"
+                                : "网卡速度：N/A");
+
+                            string statusText;
+                            switch (mo["NetConnectionStatus"]?.ToString())
+                            {
+                                case "0": statusText = "断开连接"; break;
+                                case "1": statusText = "连接中"; break;
+                                case "2": statusText = "已连接"; break;
+                                case "3": statusText = "断开连接"; break;
+                                case "4": statusText = "硬件不存在"; break;
+                                case "5": statusText = "硬件禁用"; break;
+                                case "6": statusText = "硬件故障"; break;
+                                case "7": statusText = "媒体断开连接"; break;
+                                case "8": statusText = "进行身份验证"; break;
+                                case "9": statusText = "身份验证成功"; break;
+                                case "10": statusText = "身份验证失败"; break;
+                                case "11": statusText = "地址无效"; break;
+                                case "12": statusText = "所需的凭据"; break;
+                                default: statusText = "未知"; break;
+                            }
+                            AddMessage("点亮情况：" + statusText);
+
+                            ManagementObject matchedConfig = null;
+                            string ifIdx = mo["InterfaceIndex"]?.ToString();
+                            string currentMac = mo["MACAddress"]?.ToString();
+                            if (!string.IsNullOrEmpty(ifIdx))
+                                configByIndex.TryGetValue(ifIdx, out matchedConfig);
+                            if (matchedConfig == null && !string.IsNullOrEmpty(currentMac))
+                                configByMac.TryGetValue(currentMac, out matchedConfig);
+
+                            if (matchedConfig != null && matchedConfig["IPEnabled"] is bool ipEnabled && ipEnabled)
+                            {
+                                if (matchedConfig["IPAddress"] is string[] ipAddresses)
+                                {
+                                    foreach (string ipStr in ipAddresses)
+                                    {
+                                        if (ipStr.Contains(".")) AddMessage("IPV4地址：" + ipStr);
+                                        else if (ipStr.Contains(":")) AddMessage("IPV6地址：" + ipStr);
+                                    }
+                                }
+                                if (matchedConfig["DNSServerSearchOrder"] is string[] dnsServers)
+                                {
+                                    foreach (string dns in dnsServers)
+                                    {
+                                        if (dns.Contains(".")) AddMessage("IPV4域名：" + dns);
+                                        else if (dns.Contains(":")) AddMessage("IPV6域名：" + dns);
+                                    }
+                                }
+                                if (matchedConfig["DHCPEnabled"] != null)
+                                    AddMessage("自动获取：" + matchedConfig["DHCPEnabled"].ToString());
+                            }
+                        }
+                    }
+
+                    foreach (var ipMo in allConfigs)
+                        ipMo.Dispose();
                 }
             }
             catch (Exception ex)
@@ -300,633 +312,663 @@ namespace ipset
             AddMessage("-------------------适配器信息输出结束---------------------");
         }
 
-        // 选择网卡下拉列表时候显示对应的网卡
+        private static NetworkInterface FindNetworkInterfaceByName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+                return null;
+            return NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(a => a.Name == name);
+        }
+
+        private static string GetWmiAdapterDescription(string netConnectionId)
+        {
+            if (string.IsNullOrEmpty(netConnectionId))
+                return null;
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT NetConnectionID, Description FROM Win32_NetworkAdapter"))
+                using (var collection = searcher.Get())
+                {
+                    foreach (ManagementObject mo in collection.Cast<ManagementObject>())
+                    {
+                        using (mo)
+                        {
+                            if (mo["NetConnectionID"]?.ToString() == netConnectionId)
+                                return mo["Description"]?.ToString() ?? "";
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // 选择网卡下拉列表时刷新界面显示（需在 UI 线程调用）
         public void SelectNetCard()
         {
-            if (ComboBox_NetCard.SelectedValue == null || !GetNetWork(ComboBox_NetCard.SelectedValue.ToString()))
+            string selectedName = ComboBox_NetCard.SelectedValue as string;
+            NetworkInterface adapter = FindNetworkInterfaceByName(selectedName);
+
+            _nicEnable = false;
+            _useDhcp = false;
+            _nicConnect = false;
+            _use2Ip = false;
+
+            if (adapter == null)
             {
-                ListNetWork();
-                MessageBox.Show("网卡名字不正确，已重新刷新网卡信息，选择的网卡可能变了，请重新选择...");
+                // 已停用的网卡不会出现在 NetworkInterface 列表中，需查 WMI 区分“停用”与“已移除/名字错误”
+                string wmiDesc = GetWmiAdapterDescription(selectedName);
+                if (wmiDesc == null)
+                {
+                    _ = RefreshNetworkListAsync();
+                    MessageBox.Show("网卡名字不正确，已重新刷新网卡信息，选择的网卡可能变了，请重新选择...");
+                    return;
+                }
+
+                _nicName = selectedName;
+                this.Title = "修改器  " + wmiDesc + (IpClass.IsElevated ? "" : " （已禁用部分按钮，完整功能请用管理员身份运行）");
+                ClearIpInputs();
+                return;
             }
 
-            IpClass.NiceEnable = false;
-            IpClass.UseDhcp = false;
-            IpClass.NicConnect = false;
-            IpClass.Use2Ip = false;
+            _nicEnable = true;
+            _nicName = adapter.Name;
+            this.Title = "修改器  " + adapter.Description + (IpClass.IsElevated ? "" : " （已禁用部分按钮，完整功能请用管理员身份运行）");
 
-            NetworkInterface[] adapters = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface adapter in adapters)
-            {
-                if (adapter.Name != ComboBox_NetCard.SelectedValue.ToString())
-                    continue;        //处理下拉列表,和前面读取的表项比较如果不匹配就继续匹配
+            TextBox_MAC.Text = adapter.GetPhysicalAddress().ToString();
+            if (adapter.OperationalStatus == OperationalStatus.Up)
+                _nicConnect = true;
 
-                IpClass.NiceEnable = true;    //匹配成功说明网卡起来了,读取网卡信息
-                IPInterfaceProperties ip = adapter.GetIPProperties();
-                UnicastIPAddressInformationCollection netIpAdds = ip.UnicastAddresses;
-                GatewayIPAddressInformationCollection gatewayIpAdds = ip.GatewayAddresses;
-                IPAddressCollection dnsServers = ip.DnsAddresses;
-
-                IpClass.NicName = adapter.Name;                 //如果匹配先保存网卡名字和描述到ip临时表
-                IpClass.NicDescript = adapter.Description;
-                // 显示网卡描述并在非管理员运行时追加说明
-                this.Title = "修改器  " + IpClass.NicDescript + (myipset.IpClass.IsElevated ? "" : " （已禁用部分按钮，完整功能请用管理员身份运行）");
-
-                TextBox_MAC.Text = adapter.GetPhysicalAddress().ToString();
-                TextBox_MTU.Text = ip.GetIPv4Properties().Mtu.ToString();
-                IpClass.UseDhcp = ip.GetIPv4Properties().IsDhcpEnabled;
-                if (adapter.OperationalStatus == OperationalStatus.Up)
-                {
-                    IpClass.NicConnect = true;
-                }
-
-                //处理IP和掩码,最多2组IPv4
-                int index1 = 0;
-                TextBox_IP1.Text = "";
-                TextBox_Mask1.Text = "";
-                TextBox_IP2.Text = "";
-                TextBox_Mask2.Text = "";
-                TextBox_GateWay.Text = "";
-                TextBox_DNS1.Text = "";
-                TextBox_DNS2.Text = "";
-                foreach (UnicastIPAddressInformation ipadd in netIpAdds)
-                {
-                    if (ipadd.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) //判断ipV4
-                    {
-                        index1++;   //多个ip处理
-                        if (index1 == 1)
-                        {
-                            TextBox_IP1.Text = ipadd.Address.ToString();
-                            TextBox_Mask1.Text = ipadd.IPv4Mask.ToString();
-                        }
-                        if (index1 == 2)
-                        {
-                            IpClass.Use2Ip = true;
-                            TextBox_IP2.Text = ipadd.Address.ToString();
-                            TextBox_Mask2.Text = ipadd.IPv4Mask.ToString();
-                        }
-                    }
-                }
-
-                //处理网关
-                foreach (GatewayIPAddressInformation gateway in gatewayIpAdds)
-                {
-                    // 仅使用 IPv4 网关地址，忽略 IPv6（本程序仅处理 IPv4）
-                    if (gateway.Address != null && gateway.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    {
-                        TextBox_GateWay.Text = gateway.Address.ToString();
-                        break; // 使用第一个 IPv4 网关即可
-                    }
-                }
-
-                //处理DNS服务器地址,最多2组
-                int index2 = 0;
-                foreach (IPAddress dns in dnsServers)
-                {
-                    if (dns.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) //判断ipv4的dns
-                    {
-                        index2++;   //多个dns处理
-                        if (index2 == 1) TextBox_DNS1.Text = dns.ToString();
-                        if (index2 == 2) TextBox_DNS2.Text = dns.ToString();
-                    }
-                }
-            }
+            string[] cfg = ReadAdapterIpv4Config(adapter, out _useDhcp, out _use2Ip, out int mtu);
+            TextBox_MTU.Text = mtu > 0 ? mtu.ToString() : "";
+            TextBox_IP1.Text = cfg[1];
+            TextBox_Mask1.Text = cfg[2];
+            TextBox_GateWay.Text = cfg[3];
+            TextBox_DNS1.Text = cfg[4];
+            TextBox_DNS2.Text = cfg[5];
+            TextBox_IP2.Text = cfg[6];
+            TextBox_Mask2.Text = cfg[7];
         }
 
-        // 设置网卡ip地址
-        public bool SetNetworkAdapter()
+        private static string[] ReadAdapterIpv4Config(NetworkInterface adapter, out bool useDhcp, out bool use2Ip, out int mtu)
         {
-            // 在可能从后台线程调用本方法前，确保需要的UI相关校验在UI线程执行
-            bool saveOk = false;
-            TextBox_Message.Dispatcher.Invoke(() => { saveOk = Savelastip(); });
-            if (!saveOk)
+            var cfg = new string[9];
+            for (int i = 0; i < cfg.Length; i++) cfg[i] = "";
+            cfg[8] = "false";
+
+            useDhcp = false;
+            use2Ip = false;
+            mtu = 0;
+
+            IPInterfaceProperties ip = adapter.GetIPProperties();
+            try
             {
-                TextBox_Message.Dispatcher.Invoke(() => { MessageBox.Show("保存历史IP信息不成功，请刷新网卡信息后再尝试"); });
+                var ipv4Props = ip.GetIPv4Properties();
+                mtu = ipv4Props.Mtu;
+                useDhcp = ipv4Props.IsDhcpEnabled;
+            }
+            catch { }
+
+            int ipIdx = 0;
+            foreach (UnicastIPAddressInformation ipadd in ip.UnicastAddresses)
+            {
+                if (ipadd.Address == null || ipadd.Address.AddressFamily != AddressFamily.InterNetwork)
+                    continue;
+                ipIdx++;
+                if (ipIdx == 1)
+                {
+                    cfg[1] = ipadd.Address.ToString();
+                    cfg[2] = ipadd.IPv4Mask?.ToString() ?? "";
+                }
+                else if (ipIdx == 2)
+                {
+                    use2Ip = true;
+                    cfg[6] = ipadd.Address.ToString();
+                    cfg[7] = ipadd.IPv4Mask?.ToString() ?? "";
+                    cfg[8] = "true";
+                    break;
+                }
+            }
+
+            foreach (GatewayIPAddressInformation gateway in ip.GatewayAddresses)
+            {
+                if (gateway.Address != null && gateway.Address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    cfg[3] = gateway.Address.ToString();
+                    break;
+                }
+            }
+
+            int dnsIdx = 0;
+            foreach (IPAddress dns in ip.DnsAddresses)
+            {
+                if (dns.AddressFamily != AddressFamily.InterNetwork)
+                    continue;
+                dnsIdx++;
+                if (dnsIdx == 1) cfg[4] = dns.ToString();
+                else if (dnsIdx == 2) { cfg[5] = dns.ToString(); break; }
+            }
+
+            return cfg;
+        }
+
+        private void ClearIpInputs()
+        {
+            TextBox_IP1.Text = "";
+            TextBox_Mask1.Text = "";
+            TextBox_IP2.Text = "";
+            TextBox_Mask2.Text = "";
+            TextBox_GateWay.Text = "";
+            TextBox_DNS1.Text = "";
+            TextBox_DNS2.Text = "";
+        }
+
+        // 在 UI 线程采集当前网卡历史状态及待应用配置，随后后台执行互不阻塞
+        private bool TryBuildApplyContext(out ApplyContext ctx)
+        {
+            ctx = null;
+            string selectedName = ComboBox_NetCard.SelectedValue as string;
+            NetworkInterface adapter = FindNetworkInterfaceByName(selectedName);
+            if (adapter == null)
+            {
+                MessageBox.Show("保存历史IP信息不成功，请刷新网卡信息后再尝试（或确认网卡已启用）");
                 return false;
             }
 
-            //如果是地址是自动获取的,上面已经修改为dhcp模式了,完成任务直接结束
-            if (IpClass.UseDhcp)
+            string[] lastArray = ReadAdapterIpv4Config(adapter, out bool lastUseDhcp, out bool lastUse2Ip, out _);
+            int ifIndex = -1;
+            try { ifIndex = adapter.GetIPProperties().GetIPv4Properties().Index; } catch { }
+
+            ctx = new ApplyContext
             {
-                AddMessage("netsh interface ip set address name=\"" + IpClass.NicName + "\" source=dhcp");
-                AddMessage("netsh interface ip set dns name=\"" + IpClass.NicName + "\" source=dhcp");
-                RunNetshCommand("interface ip set address name=\"" + IpClass.NicName + "\" source=dhcp");
-                RunNetshCommand("interface ip set dns name=\"" + IpClass.NicName + "\" source=dhcp");
-                // 等待 DHCP 分配一个有效的 IPv4（非 APIPA 169.254.x.x），最多等待 15 秒
-                try
+                NicName = adapter.Name,
+                AdapterId = adapter.Id,
+                InterfaceIndex = ifIndex,
+                UseDhcp = _useDhcp,
+                Use2Ip = _use2Ip,
+                LastUseDhcp = lastUseDhcp,
+                LastUse2Ip = lastUse2Ip,
+                LastArray = lastArray
+            };
+
+            if (!_useDhcp)
+            {
+                ctx.IP1 = TextBox_IP1.Text.Trim();
+                ctx.Mask1 = TextBox_Mask1.Text.Trim();
+                ctx.Gateway = TextBox_GateWay.Text.Trim();
+                ctx.DNS1 = TextBox_DNS1.Text.Trim();
+                ctx.DNS2 = TextBox_DNS2.Text.Trim();
+                ctx.IP2 = _use2Ip ? TextBox_IP2.Text.Trim() : "";
+                ctx.Mask2 = _use2Ip ? TextBox_Mask2.Text.Trim() : "";
+
+                string err = NetValidation.ValidateSchemeInputs(
+                    ctx.IP1, ctx.Mask1, ctx.Gateway, ctx.DNS1, ctx.DNS2,
+                    ctx.Use2Ip, ctx.IP2, ctx.Mask2, checkFirstOctet: true);
+                if (err != null)
                 {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    bool found = false;
-                    while (sw.ElapsedMilliseconds < 15000)
+                    MessageBox.Show(err);
+                    AddMessage("配置校验失败: " + err);
+                    AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
+                    return false;
+                }
+            }
+
+            // 校验通过后再记录历史，避免无效输入污染历史列表
+            _historyRecords.Add(lastArray);
+            _historyCurrentIndex = _historyRecords.Count - 1;
+            return true;
+        }
+
+        private static bool TryUpdateMaskInPlace(int ifIndex, string ipAddress, string subnetMask)
+        {
+            if (ifIndex < 0 || string.IsNullOrEmpty(ipAddress) || string.IsNullOrEmpty(subnetMask))
+                return false;
+
+            byte[] ipBytes = IPAddress.Parse(ipAddress).GetAddressBytes();
+            int targetIp = BitConverter.ToInt32(ipBytes, 0);
+
+            byte[] maskBytes = IPAddress.Parse(subnetMask).GetAddressBytes();
+            uint maskVal = ((uint)maskBytes[0] << 24) | ((uint)maskBytes[1] << 16) | ((uint)maskBytes[2] << 8) | maskBytes[3];
+            byte prefixLen = 0;
+            while ((maskVal & 0x80000000u) != 0)
+            {
+                prefixLen++;
+                maskVal <<= 1;
+            }
+
+            IntPtr tablePtr = IntPtr.Zero;
+            try
+            {
+                if (GetUnicastIpAddressTable(2 /* AF_INET */, out tablePtr) != 0 || tablePtr == IntPtr.Zero)
+                    return false;
+
+                int count = Marshal.ReadInt32(tablePtr, 0);
+                const int tableOffset = 8; // 4字节 NumEntries + 4字节对齐填充
+                const int rowSize = 80;    // sizeof(MIB_UNICASTIPADDRESS_ROW)
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr rowPtr = IntPtr.Add(tablePtr, tableOffset + i * rowSize);
+                    if (Marshal.ReadInt16(rowPtr, 0) == 2 &&
+                        Marshal.ReadInt32(rowPtr, 40) == ifIndex &&
+                        Marshal.ReadInt32(rowPtr, 4) == targetIp)
                     {
-                        NetworkInterface[] adapters = NetworkInterface.GetAllNetworkInterfaces();
-                        foreach (NetworkInterface adapter in adapters)
+                        Marshal.WriteByte(rowPtr, 60, prefixLen);
+                        return SetUnicastIpAddressEntry(rowPtr) == 0;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (tablePtr != IntPtr.Zero)
+                    FreeMibTable(tablePtr);
+            }
+            return false;
+        }
+
+        private static bool InvokeWmiNetConfig(string adapterId, string methodName, Action<ManagementBaseObject> fillParams)
+        {
+            if (string.IsNullOrEmpty(adapterId))
+                return false;
+
+            try
+            {
+                string safeId = adapterId.Replace("'", "''");
+                using (var searcher = new ManagementObjectSearcher($"SELECT * FROM Win32_NetworkAdapterConfiguration WHERE SettingID = '{safeId}'"))
+                using (var collection = searcher.Get())
+                {
+                    foreach (ManagementObject mo in collection.Cast<ManagementObject>())
+                    {
+                        using (mo)
                         {
-                            if (adapter.Name != IpClass.NicName) continue;
-                            var ipprops = adapter.GetIPProperties();
-                            foreach (var uni in ipprops.UnicastAddresses)
+                            using (var inParams = mo.GetMethodParameters(methodName))
                             {
-                                if (uni.Address != null && uni.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                                fillParams(inParams);
+                                using (var outParams = mo.InvokeMethod(methodName, inParams, null))
                                 {
-                                    var b = uni.Address.GetAddressBytes();
-                                    if (b.Length >= 2 && b[0] == 169 && b[1] == 254)
-                                        continue; // APIPA, 忽略
-                                    found = true; break;
+                                    uint ret = outParams?["ReturnValue"] != null ? Convert.ToUInt32(outParams["ReturnValue"]) : 1u;
+                                    return ret == 0;
                                 }
                             }
-                            if (found) break;
                         }
-                        if (found) break;
-                        System.Threading.Thread.Sleep(1000);
                     }
-                    sw.Stop();
-                }
-                catch { }
-                // UI 更新需在主线程执行
-                TextBox_Message.Dispatcher.Invoke(() => { SelectNetCard(); ChangeUI(); });
-                // 从UI线程安全读取文本并在日志中输出，避免在后台线程直接访问控件属性
-                string ip1 = "", mask1 = "", gw = "";
-                TextBox_Message.Dispatcher.Invoke(() => { ip1 = TextBox_IP1.Text ?? ""; mask1 = TextBox_Mask1.Text ?? ""; gw = TextBox_GateWay.Text ?? ""; });
-                AddMessage($"获得了 IP={ip1} 掩码={mask1} 网关={gw}");
-                AddMessage("-------------网卡自动获取IP地址结束---------------");
-                return true;
-            }
-
-            //不是动态则检查IP是否合法，不合法直接退出
-            bool checkOk = false;
-            TextBox_Message.Dispatcher.Invoke(() => { checkOk = Checkinput(); });
-            if (!checkOk)
-            {
-                AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
-                return false;
-            }
-
-            //处理第一组IP掩码和网关,有变化才改变,避免不必要的更改IP导致网络暂时中断
-            if (IpClass.lastUseDhcp || IpClass.setip1 != IpClass.lastArray[1] || IpClass.setmask1 != IpClass.lastArray[2] || IpClass.setgw != IpClass.lastArray[3])
-            {
-                //如果ip、掩码和网关都不为空,则设置ip地址和子网掩码和网关
-                if (!string.IsNullOrEmpty(IpClass.setip1) && !string.IsNullOrEmpty(IpClass.setmask1) && !string.IsNullOrEmpty(IpClass.setgw))
-                {
-                    AddMessage("netsh interface ipv4 set address \"" + IpClass.NicName + "\" static " + IpClass.setip1 + " " + IpClass.setmask1 + " " + IpClass.setgw);
-                    RunNetshCommand("interface ipv4 set address \"" + IpClass.NicName + "\" static " + IpClass.setip1 + " " + IpClass.setmask1 + " " + IpClass.setgw);
-                }
-
-                //如果ip和掩码都不为空，但是没网关，则设置ip地址和子网掩码
-                if (!string.IsNullOrEmpty(IpClass.setip1) && !string.IsNullOrEmpty(IpClass.setmask1) && string.IsNullOrEmpty(IpClass.setgw))
-                {
-                    AddMessage("netsh interface ipv4 set address \"" + IpClass.NicName + "\" static " + IpClass.setip1 + " " + IpClass.setmask1);
-                    RunNetshCommand("interface ipv4 set address \"" + IpClass.NicName + "\" static " + IpClass.setip1 + " " + IpClass.setmask1);
                 }
             }
+            catch { }
+            return false;
+        }
 
-            //处理第二组IP掩码
-            if (IpClass.Use2Ip)
+        // 纯后台执行网卡 IP/DNS 修改（IP不变时仅局部修改掩码/网关/DNS，不断开现有TCP连接与服务）
+        private async Task<bool> ApplyNetworkConfigBackgroundAsync(ApplyContext ctx)
+        {
+            bool allOk = true;
+            if (ctx.UseDhcp)
             {
-                if (IpClass.lastUseDhcp || !IpClass.lastUse2Ip || IpClass.setip2 != IpClass.lastArray[6] || IpClass.setmask2 != IpClass.lastArray[7])
+                string addrCmd = $"interface ip set address name=\"{ctx.NicName}\" source=dhcp";
+                string dnsCmd = $"interface ip set dns name=\"{ctx.NicName}\" source=dhcp";
+                AddMessage("netsh " + addrCmd);
+                AddMessage("netsh " + dnsCmd);
+                allOk &= RunNetshCommand(addrCmd);
+                allOk &= RunNetshCommand(dnsCmd);
+
+                if (allOk)
                 {
-                    //如果有第二个IP和掩码且不为空，则加入第二个IP和掩码
-                    if ((IpClass.Use2Ip) && !string.IsNullOrEmpty(IpClass.setip2) && !string.IsNullOrEmpty(IpClass.setmask2))
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 15000)
                     {
-                        AddMessage("netsh interface ipv4 add address \"" + IpClass.NicName + "\" " + IpClass.setip2 + " " + IpClass.setmask2);
-                        RunNetshCommand("interface ipv4 add address \"" + IpClass.NicName + "\" " + IpClass.setip2 + " " + IpClass.setmask2);
+                        var adapter = FindNetworkInterfaceByName(ctx.NicName);
+                        if (adapter != null)
+                        {
+                            bool isDhcp = false;
+                            try { isDhcp = adapter.GetIPProperties().GetIPv4Properties().IsDhcpEnabled; } catch { }
+                            if (isDhcp && HasValidIpv4(adapter))
+                                break;
+                            if (adapter.OperationalStatus != OperationalStatus.Up && isDhcp && sw.ElapsedMilliseconds >= 1500)
+                                break;
+                        }
+                        await Task.Delay(500);
                     }
                 }
+                return allOk;
+            }
+
+            bool ip1Changed = ctx.LastUseDhcp || ctx.IP1 != ctx.LastArray[1];
+            bool mask1Changed = ctx.Mask1 != ctx.LastArray[2];
+            bool gwChanged = ctx.Gateway != ctx.LastArray[3];
+            bool primaryReset = ip1Changed;
+
+            if (ip1Changed)
+            {
+                // IP1 本身改变（或 DHCP 转静态）：重置主地址
+                string cmd = string.IsNullOrEmpty(ctx.Gateway)
+                    ? $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1}"
+                    : $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1} {ctx.Gateway}";
+                AddMessage("netsh " + cmd);
+                allOk &= RunNetshCommand(cmd);
             }
             else
             {
-                if (IpClass.lastUse2Ip)
+                // IP1 未变：尽量原地更新掩码与网关，避免触发 DAD 断开现有 TCP 连接与服务
+                if (mask1Changed)
                 {
-                    //如果有第二个IP和掩码且不为空，则加入第二个IP和掩码
+                    if (TryUpdateMaskInPlace(ctx.InterfaceIndex, ctx.IP1, ctx.Mask1))
+                    {
+                        AddMessage($"原地更新掩码为 {ctx.Mask1}（保留现有TCP连接）");
+                    }
+                    else
+                    {
+                        primaryReset = true;
+                        string cmd = string.IsNullOrEmpty(ctx.Gateway)
+                            ? $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1}"
+                            : $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1} {ctx.Gateway}";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
+                    }
+                }
 
-                    AddMessage("netsh interface ipv4 delete address \"" + IpClass.NicName + "\" " + IpClass.lastArray[6]);
-                    RunNetshCommand("interface ipv4 delete address \"" + IpClass.NicName + "\" " + IpClass.lastArray[6]);
+                if (!primaryReset && gwChanged)
+                {
+                    if (!string.IsNullOrEmpty(ctx.Gateway))
+                    {
+                        bool gwOk = InvokeWmiNetConfig(ctx.AdapterId, "SetGateways", p =>
+                        {
+                            p["DefaultIPGateway"] = new[] { ctx.Gateway };
+                            p["GatewayCostMetric"] = new ushort[] { 1 };
+                        });
+                        if (gwOk)
+                        {
+                            AddMessage($"更新网关为 {ctx.Gateway}（保留现有TCP连接）");
+                        }
+                        else
+                        {
+                            if (!string.IsNullOrEmpty(ctx.LastArray[3]))
+                                RunNetshCommand($"interface ipv4 delete route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.LastArray[3]}", logFailure: false);
+                            string cmd = $"interface ipv4 add route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.Gateway}";
+                            AddMessage("netsh " + cmd);
+                            allOk &= RunNetshCommand(cmd);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(ctx.LastArray[3]))
+                    {
+                        string cmd = $"interface ipv4 delete route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.LastArray[3]}";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
+                    }
                 }
             }
 
-            //处理DNS
-            if (IpClass.lastUseDhcp || IpClass.setdns1 != IpClass.lastArray[4] || IpClass.setdns2 != IpClass.lastArray[5])
+            // 第二 IP：若主地址已重建则只需重新添加 IP2；否则原地改掩码或先删旧 IP2 再添新 IP2
+            bool ip2Changed = ctx.IP2 != ctx.LastArray[6];
+            bool mask2Changed = ctx.Mask2 != ctx.LastArray[7];
+            if (!primaryReset && ctx.LastUse2Ip)
             {
-                //如果任意一个DNS非空,那么设置DNS
-                if (!string.IsNullOrEmpty(IpClass.setdns1))
+                if (!ctx.Use2Ip || ip2Changed)
                 {
-                    AddMessage("netsh interface ipv4 set dns \"" + IpClass.NicName + "\" static " + IpClass.setdns1 + " register=primary");
-                    RunNetshCommand("interface ipv4 set dns \"" + IpClass.NicName + "\" static " + IpClass.setdns1 + " register=primary");
+                    if (!string.IsNullOrEmpty(ctx.LastArray[6]))
+                    {
+                        string cmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
+                    }
+                }
+                else if (mask2Changed && !TryUpdateMaskInPlace(ctx.InterfaceIndex, ctx.IP2, ctx.Mask2))
+                {
+                    string delCmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
+                    AddMessage("netsh " + delCmd);
+                    allOk &= RunNetshCommand(delCmd);
+                    ip2Changed = true; // 触发下方重新添加
+                }
+            }
+
+            if (ctx.Use2Ip && (primaryReset || !ctx.LastUse2Ip || ip2Changed) && !string.IsNullOrEmpty(ctx.IP2) && !string.IsNullOrEmpty(ctx.Mask2))
+            {
+                string cmd = $"interface ipv4 add address \"{ctx.NicName}\" {ctx.IP2} {ctx.Mask2}";
+                AddMessage("netsh " + cmd);
+                allOk &= RunNetshCommand(cmd);
+            }
+
+            // DNS 修改：优先单次 WMI 调用（毫秒级，不影响现有连接），失败再回退 netsh
+            if (ctx.LastUseDhcp || ctx.DNS1 != ctx.LastArray[4] || ctx.DNS2 != ctx.LastArray[5])
+            {
+                string[] dnsList = null;
+                if (!string.IsNullOrEmpty(ctx.DNS1))
+                    dnsList = string.IsNullOrEmpty(ctx.DNS2) ? new[] { ctx.DNS1 } : new[] { ctx.DNS1, ctx.DNS2 };
+
+                if (InvokeWmiNetConfig(ctx.AdapterId, "SetDNSServerSearchOrder", p => p["DNSServerSearchOrder"] = dnsList))
+                {
+                    AddMessage(dnsList == null ? "已清空静态DNS（保留现有TCP连接）" : $"已更新DNS为 {string.Join(", ", dnsList)}（保留现有TCP连接）");
                 }
                 else
                 {
-                    AddMessage("netsh interface ipv4 delete dns \"" + IpClass.NicName + "\" all");
-                    RunNetshCommand("interface ipv4 delete dns \"" + IpClass.NicName + "\" all");
-                }
-
-                if (!string.IsNullOrEmpty(IpClass.setdns2))
-                {
-                    string DNS2Command = $"interface ipv4 add dns \"{IpClass.NicName}\" {IpClass.setdns2}";
-                    AddMessage("netsh " + DNS2Command);
-                    RunNetshCommand(DNS2Command);
-                }
-            }
-            TextBox_Message.Dispatcher.Invoke(() => { SelectNetCard(); ChangeUI(); });
-            AddMessage("---------------修改网卡结束-----------------");
-            return true;
-        }
-
-        public bool CheckIP(string ip)
-        {
-            // 尝试解析IP地址
-            if (!IPAddress.TryParse(ip, out IPAddress address))
-            {
-                AddMessage("无效的IP地址：" + ip);
-                return false;
-            }
-            // 仅接受IPv4地址
-            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-            {
-                AddMessage("无效的IPv4地址：" + ip);
-                return false;
-            }
-            // 判断第一段必须在1到223之间
-            byte[] bytes = address.GetAddressBytes();
-            if (bytes[0] < 1 || bytes[0] > 223)
-            {
-                AddMessage("IP地址首段必须在1到223之间：" + ip);
-                return false;
-            }
-            AddMessage("这是合法的IP网关DNS地址：" + ip);
-            return true;
-        }
-
-        // 验证子网掩码正确性,最后一个1后面应该是全0
-        public bool CheckMask(string mask)
-        {
-            // 尝试解析子网掩码
-            if (!IPAddress.TryParse(mask, out IPAddress subnet))
-            {
-                AddMessage("无效的网络掩码：" + mask);
-                return false;
-            }
-            // 仅接受IPv4掩码
-            if (subnet.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-            {
-                AddMessage("无效的IPv4网络掩码：" + mask);
-                return false;
-            }
-
-            byte[] bytes = subnet.GetAddressBytes();
-            // 将4字节转为一个32位整数（大端序）
-            uint maskValue = ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | ((uint)bytes[3]);
-            if (maskValue == 0)
-            {
-                AddMessage("无效的网络掩码，掩码不能全为0：" + mask);
-                return false;
-            }
-            // 检查掩码连续性：从最高位开始连续为1，后面必须全为0
-            bool foundZero = false;
-            for (int i = 31; i >= 0; i--)
-            {
-                if ((maskValue & (1u << i)) != 0)
-                {
-                    if (foundZero)
+                    if (!string.IsNullOrEmpty(ctx.DNS1))
                     {
-                        AddMessage("无效的网络掩码，掩码中1和0不连续：" + mask);
-                        return false;
+                        string cmd = $"interface ipv4 set dns \"{ctx.NicName}\" static {ctx.DNS1} register=primary";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
                     }
+                    else
+                    {
+                        string cmd = $"interface ipv4 delete dns \"{ctx.NicName}\" all";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
+                    }
+
+                    if (!string.IsNullOrEmpty(ctx.DNS2))
+                    {
+                        string cmd = $"interface ipv4 add dns \"{ctx.NicName}\" {ctx.DNS2}";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
+                    }
+                }
+            }
+
+            // 等待配置同步到系统网络接口：IP未变时最多等 1.5 秒（通常 0~150ms 即完成），IP改变时最多等 10 秒
+            if (allOk && !string.IsNullOrEmpty(ctx.IP1))
+            {
+                int maxWaitMs = primaryReset ? 10000 : 1500;
+                var sw = Stopwatch.StartNew();
+                while (true)
+                {
+                    var adapter = FindNetworkInterfaceByName(ctx.NicName);
+                    if (adapter != null)
+                    {
+                        string[] cur = ReadAdapterIpv4Config(adapter, out bool curDhcp, out bool curUse2Ip, out _);
+                        bool matched = !curDhcp
+                            && cur[1] == ctx.IP1 && cur[2] == ctx.Mask1 && cur[3] == ctx.Gateway
+                            && cur[4] == ctx.DNS1 && cur[5] == ctx.DNS2
+                            && curUse2Ip == ctx.Use2Ip
+                            && (!ctx.Use2Ip || (cur[6] == ctx.IP2 && cur[7] == ctx.Mask2));
+                        if (matched)
+                            break;
+                        if (adapter.OperationalStatus != OperationalStatus.Up && sw.ElapsedMilliseconds >= 1000)
+                            break;
+                    }
+                    if (sw.ElapsedMilliseconds >= maxWaitMs)
+                        break;
+                    await Task.Delay(150);
+                }
+            }
+
+            return allOk;
+        }
+
+        private async Task ExecuteApplyConfigAsync()
+        {
+            if (!IpClass.IsElevated)
+            {
+                MessageBox.Show("当前未以管理员权限运行，请以管理员身份重新启动后再修改网络配置。");
+                return;
+            }
+
+            if (!TryBuildApplyContext(out ApplyContext ctx))
+            {
+                AddMessage("应用配置完成，结果: 失败");
+                return;
+            }
+
+            double originalApplyOpacity = Botton_ApplyConfig.Opacity;
+            double originalRefreshOpacity = Botton_RefreshConfig.Opacity;
+            Botton_ApplyConfig.IsEnabled = false;
+            Botton_RefreshConfig.IsEnabled = false;
+            ComboBox_NetCard.IsEnabled = false;
+            Botton_ApplyConfig.Opacity = 0.5;
+            Botton_RefreshConfig.Opacity = 0.5;
+
+            try
+            {
+                bool result = await Task.Run(() => ApplyNetworkConfigBackgroundAsync(ctx));
+                SelectNetCard();
+                ChangeUI();
+                if (ctx.UseDhcp)
+                {
+                    AddMessage($"获得了 IP={TextBox_IP1.Text} 掩码={TextBox_Mask1.Text} 网关={TextBox_GateWay.Text}");
+                    AddMessage("-------------网卡自动获取IP地址结束---------------");
                 }
                 else
                 {
-                    foundZero = true;
+                    AddMessage("---------------修改网卡结束-----------------");
                 }
+                AddMessage($"应用配置完成，结果: {(result ? "成功" : "失败")}");
             }
-            AddMessage("这是合法的网络掩码 地址：" + mask);
-            return true;
-        }
-
-        // 获得网络地址
-        public static string GetNetSegment(string ipAddress, string subnetMask)
-        {
-            byte[] ip = IPAddress.Parse(ipAddress).GetAddressBytes();
-            byte[] sub = IPAddress.Parse(subnetMask).GetAddressBytes();
-
-            // 网络地址=子网按位与IP地址
-            for (int i = 0; i < ip.Length; i++)
+            catch (Exception ex)
             {
-                ip[i] = (byte)((sub[i]) & ip[i]);
+                AddMessage("应用配置时出错: " + ex.Message);
             }
-            return new IPAddress(ip).ToString();
-        }
-
-        // 把条框中显示的保存到ip临时表中,并返回是否成功审核
-        public bool Checkinput()
-        {
-            // 验证IP1
-            if (!CheckIP(TextBox_IP1.Text))
+            finally
             {
-                MessageBox.Show("无效的IP地址, 确保输入的地址正确 (IP1: " + TextBox_IP1.Text + ")");
-                AddMessage("错误的 IP1：" + TextBox_IP1.Text);
-                return false;
+                Botton_ApplyConfig.IsEnabled = true;
+                Botton_RefreshConfig.IsEnabled = true;
+                ComboBox_NetCard.IsEnabled = true;
+                Botton_ApplyConfig.Opacity = originalApplyOpacity;
+                Botton_RefreshConfig.Opacity = originalRefreshOpacity;
             }
-            IpClass.setip1 = TextBox_IP1.Text;
-
-            // 验证子网掩码1
-            if (!CheckMask(TextBox_Mask1.Text))
-            {
-                MessageBox.Show("无效的网络掩码, 确保输入的地址正确 (Mask1: " + TextBox_Mask1.Text + ")");
-                AddMessage("错误的掩码1：" + TextBox_Mask1.Text);
-                return false;
-            }
-            IpClass.setmask1 = TextBox_Mask1.Text;
-
-            // 验证网关 (允许为空)
-            if (string.IsNullOrWhiteSpace(TextBox_GateWay.Text))
-                IpClass.setgw = "";
-            else if (!CheckIP(TextBox_GateWay.Text))
-            {
-                MessageBox.Show("无效的网关IP地址: " + TextBox_GateWay.Text);
-                AddMessage("错误的网关：" + TextBox_GateWay.Text);
-                return false;
-            }
-            else
-                IpClass.setgw = TextBox_GateWay.Text;
-
-            // 验证DNS1 (允许为空)
-            if (string.IsNullOrWhiteSpace(TextBox_DNS1.Text))
-                IpClass.setdns1 = "";
-            else if (!CheckIP(TextBox_DNS1.Text))
-            {
-                MessageBox.Show("无效的DNS地址: " + TextBox_DNS1.Text);
-                AddMessage("错误的 DNS1：" + TextBox_DNS1.Text);
-                return false;
-            }
-            else
-                IpClass.setdns1 = TextBox_DNS1.Text;
-
-            // 验证DNS2 (允许为空，但DNS2非空时，DNS1也必须非空)
-            if (string.IsNullOrWhiteSpace(TextBox_DNS2.Text))
-            {
-                IpClass.setdns2 = "";
-            }
-            else
-            {
-                if (string.IsNullOrWhiteSpace(TextBox_DNS1.Text))
-                {
-                    MessageBox.Show("如果设置了第二DNS地址，首选DNS地址必须不为空！");
-                    AddMessage("错误: 设置了DNS2但DNS1为空");
-                    return false;
-                }
-                if (!CheckIP(TextBox_DNS2.Text))
-                {
-                    MessageBox.Show("无效的第二DNS地址: " + TextBox_DNS2.Text);
-                    AddMessage("错误的 DNS2：" + TextBox_DNS2.Text);
-                    return false;
-                }
-                IpClass.setdns2 = TextBox_DNS2.Text;
-            }
-
-            // 验证第二IP和第二子网掩码（如果启用）
-            if (IpClass.Use2Ip)
-            {
-                if (!CheckIP(TextBox_IP2.Text))
-                {
-                    MessageBox.Show("无效的第二IP地址: " + TextBox_IP2.Text);
-                    AddMessage("错误的 IP2：" + TextBox_IP2.Text);
-                    return false;
-                }
-                IpClass.setip2 = TextBox_IP2.Text;
-
-                if (!CheckMask(TextBox_Mask2.Text))
-                {
-                    MessageBox.Show("无效的第二网络掩码: " + TextBox_Mask2.Text);
-                    AddMessage("错误的掩码2：" + TextBox_Mask2.Text);
-                    return false;
-                }
-                IpClass.setmask2 = TextBox_Mask2.Text;
-            }
-            else
-            {
-                IpClass.setip2 = "";
-                IpClass.setmask2 = "";
-            }
-
-            // 检查网关是否与IP在同一个网络段（只在网关不为空时验证）
-            if (!string.IsNullOrWhiteSpace(IpClass.setgw))
-            {
-                bool validSubnet = false;
-                // 使用IP1和其掩码检查
-                string ip1Segment = GetNetSegment(IpClass.setip1, IpClass.setmask1);
-                string gwSegment1 = GetNetSegment(IpClass.setgw, IpClass.setmask1);
-                if (ip1Segment == gwSegment1)
-                {
-                    validSubnet = true;
-                }
-                // 如果启用了第二IP且第一项不匹配，则尝试使用IP2
-                else if (IpClass.Use2Ip && !string.IsNullOrWhiteSpace(IpClass.setip2) && !string.IsNullOrWhiteSpace(IpClass.setmask2))
-                {
-                    string ip2Segment = GetNetSegment(IpClass.setip2, IpClass.setmask2);
-                    string gwSegment2 = GetNetSegment(IpClass.setgw, IpClass.setmask2);
-                    if (ip2Segment == gwSegment2)
-                        validSubnet = true;
-                }
-
-                if (!validSubnet)
-                {
-                    MessageBox.Show("无效的网关地址：网关与IP地址不在同一网段！");
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        // 得到指定网卡
-        public static ManagementObject NetWork(string networkname)
-        {
-            string netState = "SELECT * From Win32_NetworkAdapter  where PhysicalAdapter=1";
-
-            ManagementObjectSearcher searcher = new ManagementObjectSearcher(netState);
-            ManagementObjectCollection collection = searcher.Get();
-
-            foreach (ManagementObject manage in collection.Cast<ManagementObject>())
-            {
-                if (manage["NetConnectionID"].ToString() == networkname)
-                {
-                    return manage;
-                }
-            }
-            return null;
         }
 
         public void ChangeUI()
         {
-            if (IpClass.NiceEnable)         //如果网卡可用,改禁用启用的颜色
+            if (_nicEnable)
             {
                 Button_TurnCardOnOff.Content = "停用";
-                Button_TurnCardOnOff.Background = new SolidColorBrush(Color.FromRgb(0, 128, 0));
+                Button_TurnCardOnOff.Background = BrushGreen;
             }
             else
             {
                 Button_TurnCardOnOff.Content = "启用";
-                Button_TurnCardOnOff.Background = new SolidColorBrush(Color.FromRgb(128, 0, 0));
+                Button_TurnCardOnOff.Background = BrushRed;
             }
 
-            if (IpClass.UseDhcp)
-            {
-                CheckBox_DHCP.IsChecked = true;
-                if (IpClass.NicConnect)    //如果网卡联网且是DHCP,输入界面变绿色,不可编辑
-                    SetColor(Color.FromRgb(128, 255, 128), false);
-                else    // 如果网卡没联网且是DHC,输入界面变粉色,不可编辑
-                    SetColor(Color.FromRgb(255, 128, 128), false);
-            }
-            else 
-            {
-                CheckBox_DHCP.IsChecked = false;
-                if (IpClass.NicConnect)
-                    SetColor(Color.FromRgb(255, 255, 255), true);
-                else
-                    SetColor(Color.FromRgb(255, 128, 128), true);
-            }
+            CheckBox_DHCP.IsChecked = _useDhcp;
+            if (_useDhcp)
+                SetColor(_nicConnect ? BrushDhcpConnected : BrushDisconnected, false);
+            else
+                SetColor(_nicConnect ? BrushWhite : BrushDisconnected, true);
 
-            if (IpClass.Use2Ip)
-                {
-                    CheckBox_Enable2IP.IsChecked = true;
-                    TextBox_IP2.Visibility = Visibility.Visible;
-                    TextBox_Mask2.Visibility = Visibility.Visible;
-                    Lable_IP2.Visibility = Visibility.Visible;
-                    Lable_Mask2.Visibility = Visibility.Visible;
-                }
-                else
-                {
-                    CheckBox_Enable2IP.IsChecked = false;
-                    TextBox_IP2.Visibility = Visibility.Hidden;
-                    TextBox_Mask2.Visibility = Visibility.Hidden;
-                    Lable_IP2.Visibility = Visibility.Hidden;
-                    Lable_Mask2.Visibility = Visibility.Hidden;
-                }
-            }
+            CheckBox_Enable2IP.IsChecked = _use2Ip;
+            Visibility vis2Ip = _use2Ip ? Visibility.Visible : Visibility.Hidden;
+            TextBox_IP2.Visibility = vis2Ip;
+            TextBox_Mask2.Visibility = vis2Ip;
+            Lable_IP2.Visibility = vis2Ip;
+            Lable_Mask2.Visibility = vis2Ip;
+        }
 
-            // 根据进程权限调整界面，限制无管理员权限下的修改操作
-            private void ApplyElevationState()
-            {
-                if (!myipset.IpClass.IsElevated)
-                {
-                    AddMessage("当前未以管理员权限运行，已禁用修改操作。若需修改请以管理员身份重新启动。\n");
-
-                    // 使用 FindName 动态查找控件，避免对未定义字段的直接引用导致编译错误
-                    try
-                    {
-                        // 需要禁用但要保留默认颜色的按钮（网卡启用/停用和 CPing）不在此处改变颜色
-                        if (this.FindName("Botton_ApplyConfig") is Button applyBtn)
-                        {
-                            applyBtn.IsEnabled = false;
-                            applyBtn.Opacity = 0.5; // 半透明表示因权限被禁用
-                        }
-
-                        if (this.FindName("Button_TurnCardOnOff") is Button turnBtn) turnBtn.IsEnabled = false; // 网卡启用/停用保留默认外观
-
-                        if (this.FindName("Button_ChangeCardName") is Button changeNameBtn)
-                        {
-                            changeNameBtn.IsEnabled = false;
-                            changeNameBtn.Opacity = 0.5;
-                        }
-
-                        if (this.FindName("Botton_RandomMAC") is Button randMacBtn)
-                        {
-                            randMacBtn.IsEnabled = false;
-                            randMacBtn.Opacity = 0.5;
-                        }
-
-                        if (this.FindName("Botton_ManualMAC") is Button manualMacBtn)
-                        {
-                            manualMacBtn.IsEnabled = false;
-                            manualMacBtn.Opacity = 0.5;
-                        }
-
-                        if (this.FindName("Botton_DefaultMAC") is Button defaultMacBtn)
-                        {
-                            defaultMacBtn.IsEnabled = false;
-                            defaultMacBtn.Opacity = 0.5;
-                        }
-
-                        if (this.FindName("Botton_ManualMTU") is Button manualMtuBtn)
-                        {
-                            manualMtuBtn.IsEnabled = false;
-                            manualMtuBtn.Opacity = 0.5;
-                        }
-
-                        if (this.FindName("Botton_DefaultMTU") is Button defaultMtuBtn)
-                        {
-                            defaultMtuBtn.IsEnabled = false;
-                            defaultMtuBtn.Opacity = 0.5;
-                        }
-
-                        if (this.FindName("Botton_SaveFangAn") is Button saveFanganBtn)
-                        {
-                            // 保存方案无需管理员权限，保持可用，无需改变颜色
-                            saveFanganBtn.IsEnabled = true;
-                        }
-
-                        // 菜单项，如存在则禁用“应用”项
-                        if (this.FindName("FanAn_MenuItem_Apply") is MenuItem miApply) miApply.IsEnabled = false;
-                    }
-                    catch (Exception)
-                    {
-                        // 忽略运行时查找异常
-                    }
-                }
-            }
-
-        private void RunNetshCommand(string command)
+        private void ApplyElevationState()
         {
-            using (Process process = new Process())
+            if (IpClass.IsElevated)
+                return;
+
+            AddMessage("当前未以管理员权限运行，已禁用修改操作。若需修改请以管理员身份重新启动。\n");
+
+            Button[] disabledWithOpacity =
             {
-                process.StartInfo.FileName = "netsh.exe";
-                process.StartInfo.Arguments = command;
-                process.StartInfo.UseShellExecute = false;
-                process.StartInfo.RedirectStandardOutput = true;
-                process.StartInfo.RedirectStandardError = true;
-                process.StartInfo.CreateNoWindow = true;
+                Botton_ApplyConfig, Button_ChangeCardName,
+                Botton_RandomMAC, Botton_ManualMAC, Botton_DefaultMAC,
+                Botton_ManualMTU, Botton_DefaultMTU
+            };
+            foreach (Button btn in disabledWithOpacity)
+            {
+                btn.IsEnabled = false;
+                btn.Opacity = 0.5;
+            }
 
-                process.Start();
-                string output = process.StandardOutput.ReadToEnd();
-                string error = process.StandardError.ReadToEnd();
-                process.WaitForExit();
+            Button_TurnCardOnOff.IsEnabled = false; // 保留默认外观
+            Botton_SaveFangAn.IsEnabled = true;     // 保存方案无需管理员权限
+            FanAn_MenuItem_Apply.IsEnabled = false;
+        }
 
-                if (!string.IsNullOrEmpty(error))
+        private bool RunNetshCommand(string command, bool logFailure = true)
+        {
+            try
+            {
+                using (var process = new Process())
                 {
-                    Console.WriteLine("Error: " + error);
+                    process.StartInfo = new ProcessStartInfo
+                    {
+                        FileName = "netsh.exe",
+                        Arguments = command,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+
+                    var errorSb = new StringBuilder();
+                    process.ErrorDataReceived += (s, e) => { if (e.Data != null) errorSb.AppendLine(e.Data); };
+
+                    process.Start();
+                    process.BeginErrorReadLine();
+                    string output = process.StandardOutput.ReadToEnd();
+                    if (!process.WaitForExit(30000))
+                    {
+                        try { process.Kill(); } catch { }
+                        if (logFailure) AddMessage($"netsh 执行超时: {command}");
+                        return false;
+                    }
+                    // 确保异步 stderr 读取完成
+                    process.WaitForExit();
+
+                    string error = errorSb.ToString().Trim();
+                    if (process.ExitCode != 0 || !string.IsNullOrEmpty(error))
+                    {
+                        string detail = !string.IsNullOrEmpty(error) ? error : output.Trim();
+                        if (logFailure && !string.IsNullOrEmpty(detail))
+                            AddMessage($"netsh 返回提示({process.ExitCode}): {detail}");
+                        return process.ExitCode == 0;
+                    }
+                    return true;
                 }
-                else
-                {
-                    Console.WriteLine("Output: " + output);
-                }
+            }
+            catch (Exception ex)
+            {
+                if (logFailure) AddMessage($"执行 netsh 出错: {ex.Message}");
+                return false;
             }
         }
 
-        //读取配置文件 config.cfg 然后生成一个配置方案的下拉集合
+        // 读取配置文件 config.cfg
         public void ReadConfig()
         {
-            IpClass.netConfigDict = new Dictionary<string, NetConfig>();
-
-            if (!File.Exists("config.cfg"))
+            _netConfigDict = new Dictionary<string, NetConfig>();
+            if (!File.Exists(ConfigFilePath))
             {
-                //File.Create("config.cfg").Close();    //创建文件. 后改为如果没有不创建,以没有方案文件运行
+                ListBox_FangAn.ItemsSource = null;
                 return;
             }
 
-            using (StreamReader sr = File.OpenText("config.cfg"))
+            try
             {
-                IpClass.configfile = sr.ReadToEnd();
-            }
+                string content = File.ReadAllText(ConfigFilePath, Encoding.UTF8)
+                    .Replace("\n", "")
+                    .Replace("\r", "");
 
-            //去掉回车和换行符
-            IpClass.configfile = IpClass.configfile.Replace("\n", "").Replace("\r", "");
-
-            //每个方案用|隔开，每个方案的具体地IP用#隔开，用分隔符读取多个方案
-            string[] configArray = IpClass.configfile.Split('|');
-
-            foreach (string config in configArray)
-            {
-                if (config.Length > 0)
+                foreach (string raw in content.Split('|'))
                 {
-                    NetConfig nc = new NetConfig(config);
-                    IpClass.netConfigDict.Add(nc.Name, nc);
+                    if (string.IsNullOrWhiteSpace(raw))
+                        continue;
+
+                    NetConfig nc = new NetConfig(raw);
+                    if (string.IsNullOrWhiteSpace(nc.Name))
+                        continue;
+
+                    _netConfigDict[nc.Name] = nc;
                     AddMessage($"========== 方案：{nc.Name} ==========");
                     AddMessage($"IP1 地址\t\t{(nc.IP1 == "" ? "无" : nc.IP1)}");
                     AddMessage($"IP1 掩码\t\t{(nc.Mask1 != "" ? nc.Mask1 : "无")}");
@@ -936,28 +978,33 @@ namespace ipset
                     AddMessage($"IP2 地址\t\t{(nc.IP2 != "" ? nc.IP2 : "无")}");
                     AddMessage($"IP2 掩码\t\t{(nc.Mask2 != "" ? nc.Mask2 : "无")}");
                 }
+                ListBox_FangAn.ItemsSource = _netConfigDict.Keys.ToList();
             }
-            ListBox_FangAn.ItemsSource = IpClass.netConfigDict.Keys;
+            catch (Exception ex)
+            {
+                AddMessage("读取配置文件出错: " + ex.Message);
+            }
         }
 
         public void SaveConfig()
         {
-            if (!File.Exists("config.cfg"))
+            try
             {
-                File.Create("config.cfg").Close();    //创建文件. 后改为如果没有不创建,以没有方案文件运行
+                using (var sw = new StreamWriter(ConfigFilePath, false, Encoding.UTF8))
+                {
+                    foreach (NetConfig config in _netConfigDict.Values)
+                    {
+                        string saveString = config.Writebackfile();
+                        AddMessage("写入  " + saveString);
+                        sw.WriteLine(saveString);
+                    }
+                }
+                AddMessage("已保存配置方案");
             }
-
-            FileStream fs = new FileStream("config.cfg", FileMode.Truncate, FileAccess.Write);
-            StreamWriter sw = new StreamWriter(fs);
-
-            foreach (NetConfig config in IpClass.netConfigDict.Values)
+            catch (Exception ex)
             {
-                string saveString = config.Writebackfile();
-                AddMessage("写入  " + saveString);
-                sw.WriteLine(saveString);
+                MessageBox.Show($"保存配置方案失败: {ex.Message}");
             }
-            sw.Close();
-            AddMessage("已保存配置方案");
         }
 
         private void DisplayHistoryRecord(string[] record)
@@ -971,376 +1018,427 @@ namespace ipset
             TextBox_IP2.Text = record[6];
             TextBox_Mask2.Text = record[7];
 
-            // 根据记录中的第二IP启用标记显示或隐藏第二IP的文本框
-            if (record[8] == "true")
-            {
-                TextBox_IP2.Visibility = Visibility.Visible;
-                TextBox_Mask2.Visibility = Visibility.Visible;
-                Lable_IP2.Visibility = Visibility.Visible;
-                Lable_Mask2.Visibility = Visibility.Visible;
-                CheckBox_Enable2IP.IsChecked = true;
-            }
-            else
-            {
-                TextBox_IP2.Visibility = Visibility.Hidden;
-                TextBox_Mask2.Visibility = Visibility.Hidden;
-                Lable_IP2.Visibility = Visibility.Hidden;
-                Lable_Mask2.Visibility = Visibility.Hidden;
-                CheckBox_Enable2IP.IsChecked = false;
-            }
-            SetColor(Colors.Yellow, true);
-        }
-
-        public bool Savelastip()
-        {
-            if (ComboBox_NetCard.SelectedValue == null || !GetNetWork(ComboBox_NetCard.SelectedValue.ToString()))
-            {
-                return false;
-            }
-
-            IpClass.lastUseDhcp = false;
-            IpClass.lastUse2Ip = false;
-
-            NetworkInterface[] adapters = NetworkInterface.GetAllNetworkInterfaces();
-            foreach (NetworkInterface adapter in adapters)
-            {
-                if (!(adapter.Name == ComboBox_NetCard.SelectedValue.ToString()))
-                    continue;
-                IPInterfaceProperties ip = adapter.GetIPProperties();
-                UnicastIPAddressInformationCollection netIpAdds = ip.UnicastAddresses;
-                GatewayIPAddressInformationCollection gatewayIpAdds = ip.GatewayAddresses;
-                IPAddressCollection dnsServers = ip.DnsAddresses;
-
-                IpClass.lastUseDhcp = ip.GetIPv4Properties().IsDhcpEnabled;
-
-                int index1 = 0;
-                Array.Clear(IpClass.lastArray, 0, IpClass.lastArray.Length);
-                foreach (UnicastIPAddressInformation ipadd in netIpAdds)
-                {
-                    if (ipadd.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    {
-                        index1++;
-                        if (index1 == 1)
-                        {
-                            IpClass.lastUse2Ip = false;
-                            IpClass.lastArray[1] = ipadd.Address.ToString();
-                            IpClass.lastArray[2] = ipadd.IPv4Mask.ToString();
-                            IpClass.lastArray[8] = "false";
-                        }
-                        if (index1 == 2)
-                        {
-                            IpClass.lastUse2Ip = true;
-                            IpClass.lastArray[6] = ipadd.Address.ToString();
-                            IpClass.lastArray[7] = ipadd.IPv4Mask.ToString();
-                            IpClass.lastArray[8] = "true";
-                        }
-                    }
-                }
-
-                foreach (GatewayIPAddressInformation gateway in gatewayIpAdds)
-                {
-                    // 仅保存 IPv4 网关，忽略 IPv6 或空条目
-                    if (gateway.Address != null && gateway.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    {
-                        IpClass.lastArray[3] = gateway.Address.ToString();
-                        break; // 记录第一个 IPv4 网关
-                    }
-                }
-
-                int index2 = 0;
-                foreach (IPAddress dns in dnsServers)
-                {
-                    if (dns.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    {
-                        index2++;
-                        if (index2 == 1) IpClass.lastArray[4] = dns.ToString();
-                        if (index2 == 2) IpClass.lastArray[5] = dns.ToString();
-                    }
-                }
-            }
-
-            // 保存本次记录到历史记录中
-            string[] currentRecord = new string[IpClass.lastArray.Length];
-            Array.Copy(IpClass.lastArray, currentRecord, IpClass.lastArray.Length);
-            IpClass.HistoryRecords.Add(currentRecord);
-            return true;
-        }
-
-        // 生成随机MAC地址
-        public string CreateNewMacAddress()
-        {
-            while (true)
-            {
-                Random random = new Random();
-                byte[] macBytes = new byte[6];
-                // 生成随机字节数组
-                random.NextBytes(macBytes);
-                // 将字节数组转换为MAC地址字符串
-                string macAddress = BitConverter.ToString(macBytes).Replace("-", "").ToUpper();
-                // 检查MAC地址是否合法
-                if (CheckMacAddress(macAddress))
-                    return macAddress;
-            }
-        }
-
-        //检查mac地址
-        public bool CheckMacAddress(string MAC)
-        {
-            // 定义正则表达式
-            string pattern = @"^(?i)(?!0{12}$)([0-9a-f][048c])(?:[0-9a-f]{2}){5}$";
-            Regex regex = new Regex(pattern);
-            // 验证 MAC 地址格式
-            return regex.IsMatch(MAC);
-        }
-
-        // 禁用网卡
-        public static bool DisableNetWork(ManagementObject network)
-        {
-            try
-            {
-                network.InvokeMethod("Disable", null);
-                IpClass.NiceEnable = false;
-                return true;
-            }
-            catch
-            {
-                IpClass.NiceEnable = true;
-                return false;
-            }
-        }
-
-        // 启用网卡
-        public static bool EnableNetWork(ManagementObject network)
-        {
-            try
-            {
-                network.InvokeMethod("Enable", null);
-                IpClass.NiceEnable = true;
-                return true;
-            }
-            catch
-            {
-                IpClass.NiceEnable = false;
-                return false;
-            }
-        }
-
-        private bool ConfirmMacChange()
-        {
-            MessageBoxResult result = MessageBox.Show("并非所有MAC地址都能绑定到网卡，以实际是否生效为准，确认更改网卡MAC地址？", "警告", MessageBoxButton.OKCancel, MessageBoxImage.Information);
-            return result == MessageBoxResult.OK;
+            bool has2Ip = record[8] == "true";
+            Visibility vis = has2Ip ? Visibility.Visible : Visibility.Hidden;
+            TextBox_IP2.Visibility = vis;
+            TextBox_Mask2.Visibility = vis;
+            Lable_IP2.Visibility = vis;
+            Lable_Mask2.Visibility = vis;
+            CheckBox_Enable2IP.IsChecked = has2Ip;
+            SetColor(BrushYellow, true);
         }
 
         private async Task ChangeMacAddressAsync(string newMac)
         {
-            //用此方法获取注册表内物理网卡的ID
-            string DeviceId = "";
-            string netState = "SELECT * From Win32_NetworkAdapter  where PhysicalAdapter=1";
-            if (IpClass.ShowVirtualCard)
+            string cardName = ComboBox_NetCard.SelectedValue as string;
+            if (string.IsNullOrEmpty(cardName))
             {
-                netState = "SELECT * From Win32_NetworkAdapter";
+                MessageBox.Show("请先选择有效的网卡！");
+                return;
             }
-            string cardName = ComboBox_NetCard.SelectedValue.ToString();
-            ManagementObjectSearcher searcher = new ManagementObjectSearcher(netState);
-            ManagementObjectCollection collection = searcher.Get();
-            foreach (ManagementObject manage in collection.Cast<ManagementObject>())
-            {
-                if (manage["NetConnectionID"]?.ToString() == cardName)  //直接用列表名匹配
-                {
-                    DeviceId = int.Parse(manage["DeviceId"].ToString()).ToString("D4");
-                    //MessageBox.Show(DeviceId);
-                }
-            }
-            if (DeviceId == "")
+
+            if (MessageBox.Show(
+                "并非所有MAC地址都能绑定到网卡，以实际是否生效为准。\n更改后将自动重启网卡使新MAC生效（网络将短暂断开，IP可能会改变），确认继续？",
+                "确认更改MAC",
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Information) != MessageBoxResult.OK)
             {
                 return;
             }
 
-            //所有网卡物理信息所在位置
-            RegistryKey NetaddaptRegistry = Registry.LocalMachine.OpenSubKey("SYSTEM")
-                .OpenSubKey("CurrentControlSet")
-                .OpenSubKey("Control")
-                .OpenSubKey("Class")
-                .OpenSubKey("{4D36E972-E325-11CE-BFC1-08002bE10318}")
-                .OpenSubKey(DeviceId, true);
-            if (string.IsNullOrEmpty(newMac))
+            string oldMac = TextBox_MAC.Text.Trim();
+            SetMacButtonsEnabled(false);
+            ComboBox_NetCard.IsEnabled = false;
+            try
             {
-                try { NetaddaptRegistry.DeleteValue("NetworkAddress"); } catch (Exception) { }
-            }
-            else
-            {
-                NetaddaptRegistry.SetValue("NetworkAddress", newMac);
-                AddMessage("随机生产的MAC地址为: " + newMac);
-            }
-            NetaddaptRegistry.Close();
+                var info = await Task.Run(() =>
+                {
+                    string deviceId = "";
+                    string guid = "";
+                    using (var searcher = new ManagementObjectSearcher("SELECT NetConnectionID, DeviceId, GUID FROM Win32_NetworkAdapter"))
+                    using (var collection = searcher.Get())
+                    {
+                        foreach (ManagementObject manage in collection.Cast<ManagementObject>())
+                        {
+                            using (manage)
+                            {
+                                if (manage["NetConnectionID"]?.ToString() == cardName)
+                                {
+                                    if (int.TryParse(manage["DeviceId"]?.ToString(), out int id))
+                                        deviceId = id.ToString("D4");
+                                    guid = manage["GUID"]?.ToString() ?? "";
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return Tuple.Create(deviceId, guid);
+                });
 
-            MessageBoxResult result = MessageBox.Show("是否直接重启网卡？IP可能会改变，你也可以手动禁用启用网卡以使得更改生效。\n\n确认更改？", "是否立即生效?", MessageBoxButton.OKCancel, MessageBoxImage.Information);
-            if (result == MessageBoxResult.OK)
+                string resolvedDeviceId = info.Item1;
+                string resolvedGuid = info.Item2;
+                if (string.IsNullOrEmpty(resolvedDeviceId) && string.IsNullOrEmpty(resolvedGuid))
+                {
+                    MessageBox.Show("未找到所选网卡的注册表信息！");
+                    return;
+                }
+
+                if (!UpdateMacRegistry(resolvedGuid, resolvedDeviceId, newMac))
+                {
+                    MessageBox.Show("未找到或无权限写入该网卡的注册表项！");
+                    return;
+                }
+
+                AddMessage(string.IsNullOrEmpty(newMac) ? "已清除自定义MAC，正在重启网卡恢复默认MAC..." : $"已写入目标MAC: {newMac}，正在重启网卡...");
+
+                // 先停用并稍等驱动卸载完成，再启用以保证网卡重读注册表 NetworkAddress（WMI 失败时回退 netsh）
+                await Task.Run(() => RestartAdapter(cardName));
+
+                // 轮询等待网卡恢复并读取新 MAC（最多 12 秒，拿到新 MAC 即提前结束）
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 12000)
+                {
+                    await Task.Delay(500);
+                    var adapter = FindNetworkInterfaceByName(cardName);
+                    if (adapter == null)
+                        continue;
+
+                    string curMac = adapter.GetPhysicalAddress().ToString();
+                    bool macChanged = !string.IsNullOrEmpty(newMac)
+                        ? string.Equals(curMac, newMac, StringComparison.OrdinalIgnoreCase)
+                        : (!string.IsNullOrEmpty(oldMac) && !string.Equals(curMac, oldMac, StringComparison.OrdinalIgnoreCase));
+
+                    if (macChanged || (sw.ElapsedMilliseconds >= 4000 && adapter.OperationalStatus == OperationalStatus.Up))
+                        break;
+                }
+
+                SelectNetCard();
+                ChangeUI();
+
+                // 若启用了 DHCP 且刚重启完尚未拿到有效 IP，再短等并刷新一次 IP 显示
+                if (_nicEnable && _useDhcp && string.IsNullOrEmpty(TextBox_IP1.Text))
+                {
+                    for (int i = 0; i < 10; i++)
+                    {
+                        await Task.Delay(500);
+                        var adapter = FindNetworkInterfaceByName(cardName);
+                        if (adapter != null && HasValidIpv4(adapter))
+                        {
+                            SelectNetCard();
+                            ChangeUI();
+                            break;
+                        }
+                    }
+                }
+
+                string actualMac = TextBox_MAC.Text.Trim();
+                AddMessage("当前界面MAC地址: " + actualMac);
+                if (!string.IsNullOrEmpty(newMac) && !string.Equals(actualMac, newMac, StringComparison.OrdinalIgnoreCase))
+                    AddMessage("提示：网卡实际MAC未变为目标值，可能受限于网卡驱动规则或网卡尚未完全就绪，可稍后点击“刷新网卡信息”。");
+            }
+            finally
             {
-                DisableNetWork(NetWork(cardName));
-                EnableNetWork(NetWork(cardName));
-                await Task.Delay(12000);     //等待12秒差不多可以重启网卡,并刷新DHCP的IP
+                SetMacButtonsEnabled(true);
+                ComboBox_NetCard.IsEnabled = true;
             }
         }
 
-        // 网卡状态
-        public static bool GetNetWork(string netWorkName)
+        private void SetMacButtonsEnabled(bool enabled)
         {
-            string netState = "SELECT * From Win32_NetworkAdapter  where PhysicalAdapter=1";
-            ManagementObjectSearcher searcher = new ManagementObjectSearcher(netState);
-            ManagementObjectCollection collection = searcher.Get();
-            foreach (ManagementObject manage in collection.Cast<ManagementObject>())
+            Botton_RandomMAC.IsEnabled = enabled;
+            Botton_ManualMAC.IsEnabled = enabled;
+            Botton_DefaultMAC.IsEnabled = enabled;
+        }
+
+        private static bool UpdateMacRegistry(string netCfgInstanceId, string fallbackDeviceId, string newMac)
+        {
+            const string classPath = @"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002bE10318}";
+            using (RegistryKey classKey = Registry.LocalMachine.OpenSubKey(classPath, false))
             {
-                if (manage["NetConnectionID"].ToString() == netWorkName)
+                if (classKey == null)
+                    return false;
+
+                string targetSubKey = null;
+                if (!string.IsNullOrEmpty(netCfgInstanceId))
                 {
+                    foreach (string subName in classKey.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using (RegistryKey sub = classKey.OpenSubKey(subName, false))
+                            {
+                                string cfgId = sub?.GetValue("NetCfgInstanceId")?.ToString();
+                                if (string.Equals(cfgId, netCfgInstanceId, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    targetSubKey = subName;
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                if (targetSubKey == null && !string.IsNullOrEmpty(fallbackDeviceId))
+                    targetSubKey = fallbackDeviceId;
+
+                if (targetSubKey == null)
+                    return false;
+
+                using (RegistryKey adapterKey = classKey.OpenSubKey(targetSubKey, true))
+                {
+                    if (adapterKey == null)
+                        return false;
+
+                    if (string.IsNullOrEmpty(newMac))
+                    {
+                        try { adapterKey.DeleteValue("NetworkAddress", false); } catch { }
+                    }
+                    else
+                    {
+                        adapterKey.SetValue("NetworkAddress", newMac);
+                    }
                     return true;
                 }
             }
-            return false;
         }
 
-        private void Button_TurnCardOnOff_Click(object sender, RoutedEventArgs e)
+        private static bool HasValidIpv4(NetworkInterface adapter)
         {
-            string cardName = ComboBox_NetCard.SelectedValue.ToString();
-            IpClass.NicDefaultName = cardName;       //记住上次选择的网卡
-            if (Button_TurnCardOnOff.Content.ToString() == "启用")
-                if (GetNetWork(cardName))
-                {
-                    if (EnableNetWork(NetWork(cardName)))
-                    { MessageBox.Show("开启网卡成功，请稍后手动刷新IP地址!"); }
-                    else
-                    { MessageBox.Show("开启网卡失败!"); }
-                }
-                else { MessageBox.Show("网卡未找到!"); }
-
-            if (Button_TurnCardOnOff.Content.ToString() == "停用")
-                if (GetNetWork(cardName))
-                {
-                    if (DisableNetWork(NetWork(cardName)))
-                    { MessageBox.Show("禁用网卡成功!"); }
-                    else
-                    { MessageBox.Show("禁用网卡失败!"); }
-                }
-                else
-                { MessageBox.Show("网卡未找到!"); }
-            Thread.Sleep(1000);
-            SelectNetCard();
-            Thread.Sleep(1000);
-            ChangeUI();
-        }
-
-        private void Button_ChangeCardName_Click(object sender, RoutedEventArgs e)
-        {
-            string ChangeNameCommand = $"interface set interface name=\"{IpClass.NicName}\" newname=\"{ComboBox_NetCard.Text}\"";
-            AddMessage("netsh " + ChangeNameCommand);
-            RunNetshCommand(ChangeNameCommand);
-            ListNetWork();
-        }
-
-        private void Button_FindRouting_Click(object sender, RoutedEventArgs e)
-        {
-            //显示当前路由表
-            AddMessage("目的地址  \t掩码\t\t下一跳\t\t接口\t代价");
-            ManagementClass isrouteClass = new ManagementClass("Win32_IP4RouteTable");
-            ManagementObjectCollection routeColl = isrouteClass.GetInstances();
-            foreach (ManagementObject mor in routeColl.Cast<ManagementObject>())
+            return adapter.GetIPProperties().UnicastAddresses.Any(uni =>
             {
-                string routemessage = mor["Destination"] + "\t";
-                if (mor["Destination"].ToString().Length < 9)
-                    routemessage += "\t";
+                if (uni.Address == null || uni.Address.AddressFamily != AddressFamily.InterNetwork)
+                    return false;
+                byte[] b = uni.Address.GetAddressBytes();
+                return !(b.Length >= 2 && b[0] == 169 && b[1] == 254);
+            });
+        }
 
-                routemessage += mor["Mask"] + "\t";
-                if (mor["Mask"].ToString().Length < 9)
-                    routemessage += "\t";
+        private void RestartAdapter(string cardName)
+        {
+            if (InvokeWmiAdapterPower(cardName, false) != true)
+                RunNetshCommand($"interface set interface name=\"{cardName}\" admin=disabled", logFailure: false);
+            System.Threading.Thread.Sleep(1000);
+            if (InvokeWmiAdapterPower(cardName, true) != true)
+                RunNetshCommand($"interface set interface name=\"{cardName}\" admin=enabled", logFailure: false);
+        }
 
-                routemessage += mor["NextHop"] + "\t";
-                if (mor["NextHop"].ToString().Length < 9)
-                    routemessage += "\t";
+        // 查找 WMI 网卡并执行启用/停用（同时支持物理与虚拟网卡）；null=未找到，true=成功，false=失败
+        private static bool? InvokeWmiAdapterPower(string netWorkName, bool enable)
+        {
+            if (string.IsNullOrEmpty(netWorkName))
+                return null;
 
-                routemessage += mor["InterfaceIndex"] + "\t" + mor["Metric1"];
-                AddMessage(routemessage);
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT * FROM Win32_NetworkAdapter"))
+                using (var collection = searcher.Get())
+                {
+                    foreach (ManagementObject manage in collection.Cast<ManagementObject>())
+                    {
+                        using (manage)
+                        {
+                            if (manage["NetConnectionID"]?.ToString() != netWorkName)
+                                continue;
+                            try
+                            {
+                                manage.InvokeMethod(enable ? "Enable" : "Disable", null);
+                                return true;
+                            }
+                            catch
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
+            catch { }
+            return null;
+        }
+
+        private async void Button_TurnCardOnOff_Click(object sender, RoutedEventArgs e)
+        {
+            string cardName = ComboBox_NetCard.SelectedValue as string;
+            if (string.IsNullOrEmpty(cardName))
+            {
+                MessageBox.Show("请先选择有效的网卡!");
+                return;
+            }
+
+            _nicDefaultName = cardName;
+            bool isEnableAction = Button_TurnCardOnOff.Content?.ToString() == "启用";
+            Button_TurnCardOnOff.IsEnabled = false;
+
+            try
+            {
+                bool? powerResult = await Task.Run(() => InvokeWmiAdapterPower(cardName, isEnableAction));
+                if (!powerResult.HasValue)
+                {
+                    MessageBox.Show("网卡未找到!");
+                    return;
+                }
+
+                if (powerResult.Value)
+                {
+                    var sw = Stopwatch.StartNew();
+                    int maxWaitMs = isEnableAction ? 8000 : 4000;
+                    while (sw.ElapsedMilliseconds < maxWaitMs)
+                    {
+                        await Task.Delay(500);
+                        var adapter = FindNetworkInterfaceByName(cardName);
+                        if (isEnableAction)
+                        {
+                            if (adapter != null && (HasValidIpv4(adapter) || sw.ElapsedMilliseconds >= 3000))
+                                break;
+                        }
+                        else if (adapter == null)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                SelectNetCard();
+                ChangeUI();
+
+                if (isEnableAction)
+                    MessageBox.Show(powerResult.Value ? "开启网卡成功!" : "开启网卡失败!");
+                else
+                    MessageBox.Show(powerResult.Value ? "禁用网卡成功!" : "禁用网卡失败!");
+            }
+            finally
+            {
+                Button_TurnCardOnOff.IsEnabled = true;
+            }
+        }
+
+        private async void Button_ChangeCardName_Click(object sender, RoutedEventArgs e)
+        {
+            string newName = ComboBox_NetCard.Text?.Trim();
+            if (string.IsNullOrEmpty(_nicName) || string.IsNullOrEmpty(newName))
+            {
+                MessageBox.Show("网卡名字不能为空！");
+                return;
+            }
+
+            string cmd = $"interface set interface name=\"{_nicName}\" newname=\"{newName}\"";
+            AddMessage("netsh " + cmd);
+            bool ok = await Task.Run(() => RunNetshCommand(cmd));
+            if (ok)
+            {
+                _nicDefaultName = newName;
+                await Task.Delay(300);
+            }
+            await RefreshNetworkListAsync();
+        }
+
+        private async void Button_FindRouting_Click(object sender, RoutedEventArgs e)
+        {
+            AddMessage("目的地址  \t掩码\t\t下一跳\t\t接口\t代价");
+            string lines = await Task.Run(() =>
+            {
+                var sb = new StringBuilder();
+                try
+                {
+                    using (var routeClass = new ManagementClass("Win32_IP4RouteTable"))
+                    using (var routeColl = routeClass.GetInstances())
+                    {
+                        foreach (ManagementObject mor in routeColl.Cast<ManagementObject>())
+                        {
+                            using (mor)
+                            {
+                                string dest = mor["Destination"]?.ToString() ?? "";
+                                string mask = mor["Mask"]?.ToString() ?? "";
+                                string hop = mor["NextHop"]?.ToString() ?? "";
+                                sb.Append(dest).Append(dest.Length < 9 ? "\t\t" : "\t");
+                                sb.Append(mask).Append(mask.Length < 9 ? "\t\t" : "\t");
+                                sb.Append(hop).Append(hop.Length < 9 ? "\t\t" : "\t");
+                                sb.Append(mor["InterfaceIndex"]).Append('\t').AppendLine(mor["Metric1"]?.ToString());
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine("查询路由表出错: " + ex.Message);
+                }
+                return sb.ToString();
+            });
+            if (!string.IsNullOrEmpty(lines))
+                AddMessage(lines.TrimEnd('\r', '\n'));
             AddMessage("-------------------------------------------------------");
         }
 
         private async void Botton_RandomMAC_Click(object sender, RoutedEventArgs e)
         {
-            if (ConfirmMacChange())
+            byte[] macBytes = new byte[6];
+            using (var rng = RandomNumberGenerator.Create())
             {
-                await ChangeMacAddressAsync(CreateNewMacAddress());
-                SelectNetCard();
-                ChangeUI();
+                rng.GetBytes(macBytes);
             }
+            // 清零多播位(bit0=0)并置位本地管理位(bit1=1)，确保单播LAA合法且兼容无线网卡
+            macBytes[0] = (byte)((macBytes[0] & 0xFC) | 0x02);
+            await ChangeMacAddressAsync(BitConverter.ToString(macBytes).Replace("-", ""));
         }
 
         private async void Botton_ManualMAC_Click(object sender, RoutedEventArgs e)
         {
-            if (!CheckMacAddress(TextBox_MAC.Text))
+            string mac = TextBox_MAC.Text.Trim();
+            if (!MacRegex.IsMatch(mac))
             {
                 MessageBox.Show("输入的MAC地址不合法，本次更改无效");
                 return;
             }
-            if (ConfirmMacChange())
-            {
-                await ChangeMacAddressAsync(TextBox_MAC.Text);
-                SelectNetCard();
-                ChangeUI();
-            }
+            await ChangeMacAddressAsync(mac.ToUpperInvariant());
         }
 
         private async void Botton_DefaultMAC_Click(object sender, RoutedEventArgs e)
         {
-            if (ConfirmMacChange())
-            {
-                await ChangeMacAddressAsync("");
-                SelectNetCard();
-                ChangeUI();
-            }
+            await ChangeMacAddressAsync("");
         }
 
-        private void Botton_ManualMTU_Click(object sender, RoutedEventArgs e)
+        private async Task ApplyMtuAsync(int mtuValue)
         {
-            // 尝试将文本转换为整数
-            if (int.TryParse(TextBox_MTU.Text, out int mtuValue))
+            if (string.IsNullOrEmpty(_nicName))
             {
-                // 检查 MTU 值是否在 64 到 9600 之间
-                if (mtuValue >= 64 && mtuValue <= 9600)
-                {
-                    // 设置 IPv4 MTU
-                    string ipv4Command = $"interface ipv4 set subinterface \"{IpClass.NicName}\" mtu={mtuValue} store=persistent";
-                    AddMessage("netsh " + ipv4Command);
-                    RunNetshCommand(ipv4Command);
-
-                    // 设置 IPv6 MTU
-                    string ipv6Command = $"interface ipv6 set subinterface \"{IpClass.NicName}\" mtu={mtuValue} store=persistent";
-                    AddMessage("netsh " + ipv6Command);
-                    RunNetshCommand(ipv6Command);
-                    SelectNetCard();
-                    ChangeUI();
-                }
-                else
-                {
-                    MessageBox.Show("MTU 值必须在 64 到 9600 之间。");
-                }
+                MessageBox.Show("请先选择有效的网卡！");
+                return;
             }
-            else
+
+            string ipv4Cmd = $"interface ipv4 set subinterface \"{_nicName}\" mtu={mtuValue} store=persistent";
+            string ipv6Cmd = $"interface ipv6 set subinterface \"{_nicName}\" mtu={mtuValue} store=persistent";
+            AddMessage("netsh " + ipv4Cmd);
+            AddMessage("netsh " + ipv6Cmd);
+
+            await Task.Run(() =>
             {
-                MessageBox.Show("请输入一个有效的整数作为 MTU 值。");
-            }
-        }
+                RunNetshCommand(ipv4Cmd);
+                RunNetshCommand(ipv6Cmd, logFailure: false); // 兼容已禁用 IPv6 的系统
+            });
 
-        private void Botton_DefaultMTU_Click(object sender, RoutedEventArgs e)
-        {
-            string ipv4Command = $"interface ipv4 set subinterface \"{IpClass.NicName}\" mtu=1500 store=persistent";
-            AddMessage("netsh " + ipv4Command);
-            RunNetshCommand(ipv4Command);
-
-            // 设置 IPv6 MTU
-            string ipv6Command = $"interface ipv6 set subinterface \"{IpClass.NicName}\" mtu=1500 store=persistent";
-            AddMessage("netsh " + ipv6Command);
-            RunNetshCommand(ipv6Command);
             SelectNetCard();
             ChangeUI();
+        }
+
+        private async void Botton_ManualMTU_Click(object sender, RoutedEventArgs e)
+        {
+            if (!int.TryParse(TextBox_MTU.Text, out int mtuValue))
+            {
+                MessageBox.Show("请输入一个有效的整数作为 MTU 值。");
+                return;
+            }
+            if (mtuValue < 64 || mtuValue > 9600)
+            {
+                MessageBox.Show("MTU 值必须在 64 到 9600 之间。");
+                return;
+            }
+            await ApplyMtuAsync(mtuValue);
+        }
+
+        private async void Botton_DefaultMTU_Click(object sender, RoutedEventArgs e)
+        {
+            await ApplyMtuAsync(1500);
         }
 
         private void Botton_Cping_Click(object sender, RoutedEventArgs e)
@@ -1354,39 +1452,39 @@ namespace ipset
             cpingWindow.ShowDialog();
         }
 
-        private void CheckBox_VirtualCard_Checked(object sender, RoutedEventArgs e)
+        private async void CheckBox_VirtualCard_Checked(object sender, RoutedEventArgs e)
         {
-            IpClass.ShowVirtualCard = true;
-            ListNetWork();
+            _showVirtualCard = true;
+            await RefreshNetworkListAsync();
         }
 
-        private void CheckBox_VirtualCard_Unchecked(object sender, RoutedEventArgs e)
+        private async void CheckBox_VirtualCard_Unchecked(object sender, RoutedEventArgs e)
         {
-            IpClass.ShowVirtualCard = false;
-            ListNetWork();
+            _showVirtualCard = false;
+            await RefreshNetworkListAsync();
         }
 
         private void CheckBox_DHCP_Checked(object sender, RoutedEventArgs e)
         {
-            IpClass.UseDhcp = true;
+            _useDhcp = true;
             ChangeUI();
         }
 
         private void CheckBox_DHCP_Unchecked(object sender, RoutedEventArgs e)
         {
-            IpClass.UseDhcp = false;
+            _useDhcp = false;
             ChangeUI();
         }
 
         private void CheckBox_Enable2IP_Checked(object sender, RoutedEventArgs e)
         {
-            IpClass.Use2Ip = true;
+            _use2Ip = true;
             ChangeUI();
         }
 
         private void CheckBox_Enable2IP_Unchecked(object sender, RoutedEventArgs e)
         {
-            IpClass.Use2Ip = false;
+            _use2Ip = false;
             ChangeUI();
         }
 
@@ -1394,99 +1492,60 @@ namespace ipset
         {
             SelectNetCard();
             ChangeUI();
-            if (IpClass.HistoryRecords.Count > 0)
+            if (_historyRecords.Count > 0)
             {
-                IpClass.HistoryCurrentIndex = IpClass.HistoryRecords.Count - 1; //手动刷新时候更改历史为最新
-                AddMessage("历史记录已切到最新，序号: " + IpClass.HistoryCurrentIndex);
+                _historyCurrentIndex = _historyRecords.Count - 1;
+                AddMessage("历史记录已切到最新，序号: " + _historyCurrentIndex);
             }
         }
 
         private async void Botton_ApplyConfig_Click(object sender, RoutedEventArgs e)
         {
-            // 保存原始视觉状态以便恢复
-            double originalApplyOpacity = Botton_ApplyConfig.Opacity;
-            double originalRefreshOpacity = Botton_RefreshConfig.Opacity;
-
-            var originalApplyBackground = Botton_ApplyConfig.Background;
-            var originalRefreshBackground = Botton_RefreshConfig.Background;
-
-            // 应用配置期间禁用“应用”和“刷新”按钮，改变为相同色调（半透明）以示处理中
-            Botton_ApplyConfig.IsEnabled = false;
-            Botton_RefreshConfig.IsEnabled = false;
-            Botton_ApplyConfig.Opacity = 0.5;
-            Botton_RefreshConfig.Opacity = 0.5;
-
-            try
-            {
-                // 在后台线程执行修改网卡操作，避免 UI 卡顿
-                bool result = await Task.Run(() => SetNetworkAdapter());
-                AddMessage($"应用配置完成，结果: {(result ? "成功" : "失败")}");
-            }
-            catch (Exception ex)
-            {
-                AddMessage("应用配置时出错: " + ex.Message);
-            }
-            finally
-            {
-                // 恢复原始视觉状态和可用性
-                Botton_ApplyConfig.IsEnabled = true;
-                Botton_RefreshConfig.IsEnabled = true;
-
-                Botton_ApplyConfig.Opacity = originalApplyOpacity;
-                Botton_RefreshConfig.Opacity = originalRefreshOpacity;
-
-                // 恢复背景（如有被改变）
-                try { Botton_ApplyConfig.Background = originalApplyBackground; } catch { }
-                try { Botton_RefreshConfig.Background = originalRefreshBackground; } catch { }
-            }
+            await ExecuteApplyConfigAsync();
         }
 
         private void Botton_PreventIP_Click(object sender, RoutedEventArgs e)
         {
-            if (IpClass.HistoryRecords.Count == 0)
+            if (_historyRecords.Count == 0)
             {
                 MessageBox.Show("还没有历史记录");
                 return;
             }
-            if (IpClass.HistoryCurrentIndex > 0)
+            if (_historyCurrentIndex > 0)
             {
-                IpClass.HistoryCurrentIndex--;
-                DisplayHistoryRecord(IpClass.HistoryRecords[IpClass.HistoryCurrentIndex]);
-                AddMessage("显示前一条历史记录，序号: " + IpClass.HistoryCurrentIndex);
+                _historyCurrentIndex--;
+                DisplayHistoryRecord(_historyRecords[_historyCurrentIndex]);
+                AddMessage("显示前一条历史记录，序号: " + _historyCurrentIndex);
             }
             else
             {
-                DisplayHistoryRecord(IpClass.HistoryRecords[0]);
-                AddMessage("显示前一条历史记录，序号: " + IpClass.HistoryCurrentIndex);
+                DisplayHistoryRecord(_historyRecords[0]);
+                AddMessage("显示前一条历史记录，序号: " + _historyCurrentIndex);
                 MessageBox.Show("没有更多历史记录了");
             }
         }
 
         private void Botton_NextIP_Click(object sender, RoutedEventArgs e)
         {
-            if (IpClass.HistoryRecords.Count == 0)
+            if (_historyRecords.Count == 0)
             {
                 MessageBox.Show("还没有历史记录");
                 return;
             }
-            if (IpClass.HistoryCurrentIndex < IpClass.HistoryRecords.Count - 1)
+            if (_historyCurrentIndex < _historyRecords.Count - 1)
             {
-                IpClass.HistoryCurrentIndex++;
-                DisplayHistoryRecord(IpClass.HistoryRecords[IpClass.HistoryCurrentIndex]);
-                AddMessage("显示后一条历史记录，序号: " + IpClass.HistoryCurrentIndex);
+                _historyCurrentIndex++;
+                DisplayHistoryRecord(_historyRecords[_historyCurrentIndex]);
+                AddMessage("显示后一条历史记录，序号: " + _historyCurrentIndex);
             }
             else
             {
-                DisplayHistoryRecord(IpClass.HistoryRecords[IpClass.HistoryCurrentIndex]);
-                AddMessage("已是最近的历史记录，序号: " + IpClass.HistoryCurrentIndex);
+                DisplayHistoryRecord(_historyRecords[_historyCurrentIndex]);
+                AddMessage("已是最近的历史记录，序号: " + _historyCurrentIndex);
                 MessageBox.Show("已是最近的历史记录，要显示当前IP，请点击刷新网卡信息");
             }
         }
 
-        // Add a private field to store the last selected net card name
-        private string _lastNetCardSelection = string.Empty;
-
-        // Modify the ComboBox_NetCard_SelectionChanged event handler
         private void ComboBox_NetCard_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             string newSelection = ComboBox_NetCard.SelectedItem as string;
@@ -1498,17 +1557,18 @@ namespace ipset
             ChangeUI();
         }
 
+        private bool TryGetSelectedScheme(out string name, out NetConfig config)
+        {
+            name = ListBox_FangAn.SelectedItem?.ToString();
+            config = null;
+            return !string.IsNullOrEmpty(name) && _netConfigDict.TryGetValue(name, out config);
+        }
+
         private void ListBox_FangAn_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (ListBox_FangAn.SelectedItem == null)
-                return;
-            string name = ListBox_FangAn.SelectedItem?.ToString();
-            if (string.IsNullOrEmpty(name))
-                return;
-            if (!IpClass.netConfigDict.ContainsKey(name))
+            if (!TryGetSelectedScheme(out string name, out NetConfig config))
                 return;
 
-            NetConfig config = IpClass.netConfigDict[name];
             AddMessage($"========== 方案：{name} ==========");
             if (!string.IsNullOrEmpty(config.IP1)) AddMessage("IP1 地址\t\t" + config.IP1);
             if (!string.IsNullOrEmpty(config.Mask1)) AddMessage("IP1 掩码\t\t" + config.Mask1);
@@ -1521,45 +1581,51 @@ namespace ipset
 
         private void Botton_SaveFangAn_Click(object sender, RoutedEventArgs e)
         {
-            if (ListBox_FangAn.SelectedItem == null)
-                return;
-            string name = ListBox_FangAn.SelectedItem?.ToString();
-            if (string.IsNullOrEmpty(name))
-                return;
-            if (!IpClass.netConfigDict.ContainsKey(name))
+            if (!TryGetSelectedScheme(out _, out NetConfig config))
                 return;
 
-            MessageBoxResult AF = MessageBox.Show("确定用当前界面的IP覆盖选中的配置方案?\n\n你可以鼠标右键方案栏新建一个全新方案", "已有方案覆盖确认", MessageBoxButton.OKCancel, MessageBoxImage.Information);
-            if (AF == MessageBoxResult.OK)
+            MessageBoxResult af = MessageBox.Show(
+                "确定用当前界面的IP覆盖选中的配置方案?\n\n你可以鼠标右键方案栏新建一个全新方案",
+                "已有方案覆盖确认",
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Information);
+            if (af == MessageBoxResult.OK)
             {
-                NetConfig config = IpClass.netConfigDict[name];
-                config.IP1 = TextBox_IP1.Text;
-                config.Mask1 = TextBox_Mask1.Text;
-                config.Gateway = TextBox_GateWay.Text;
-                config.DNS1 = TextBox_DNS1.Text;
-                config.DNS2 = TextBox_DNS2.Text;
-                config.IP2 = TextBox_IP2.Text;
-                config.Mask2 = TextBox_Mask2.Text;
+                string[] fields =
+                {
+                    TextBox_IP1.Text.Trim(), TextBox_Mask1.Text.Trim(), TextBox_GateWay.Text.Trim(),
+                    TextBox_DNS1.Text.Trim(), TextBox_DNS2.Text.Trim(),
+                    _use2Ip ? TextBox_IP2.Text.Trim() : "",
+                    _use2Ip ? TextBox_Mask2.Text.Trim() : ""
+                };
+                if (fields.Any(f => f.IndexOfAny(new[] { '#', '|' }) >= 0))
+                {
+                    MessageBox.Show("配置字段中不能包含 '#' 或 '|' 字符！");
+                    return;
+                }
+                config.IP1 = fields[0];
+                config.Mask1 = fields[1];
+                config.Gateway = fields[2];
+                config.DNS1 = fields[3];
+                config.DNS2 = fields[4];
+                config.IP2 = fields[5];
+                config.Mask2 = fields[6];
                 SaveConfig();
             }
             else
             {
                 ListBox_FangAn.UnselectAll();
-                return;
             }
         }
 
-        private void FanAn_MenuItem_Apply_Click(object sender, EventArgs e)
+        private async void FanAn_MenuItem_Apply_Click(object sender, EventArgs e)
         {
-            if (ListBox_FangAn.SelectedItem == null)
-                return;
-            string name = ListBox_FangAn.SelectedItem?.ToString();
-            if (string.IsNullOrEmpty(name))
-                return;
-            if (!IpClass.netConfigDict.ContainsKey(name))
+            if (!IpClass.IsElevated)
                 return;
 
-            NetConfig config = IpClass.netConfigDict[name];
+            if (!TryGetSelectedScheme(out _, out NetConfig config))
+                return;
+
             AddMessage("已选择" + config.Name + "\r\n");
             CheckBox_DHCP.IsChecked = false;
             TextBox_IP1.Text = config.IP1;
@@ -1567,32 +1633,32 @@ namespace ipset
             TextBox_GateWay.Text = config.Gateway;
             TextBox_DNS1.Text = config.DNS1;
             TextBox_DNS2.Text = config.DNS2;
-            if (config.IP2 != "" && config.Mask2 != "")
-                CheckBox_Enable2IP.IsChecked = true;
-            else
-                CheckBox_Enable2IP.IsChecked = false;
+            CheckBox_Enable2IP.IsChecked = config.IP2 != "" && config.Mask2 != "";
             TextBox_IP2.Text = config.IP2;
             TextBox_Mask2.Text = config.Mask2;
 
-            SetNetworkAdapter();
+            await ExecuteApplyConfigAsync();
         }
 
         private void FanAn_MenuItem_Edit_Click(object sender, EventArgs e)
         {
-            if (ListBox_FangAn.SelectedItem == null)
-                return;
-            string name = ListBox_FangAn.SelectedItem?.ToString();
-            if (string.IsNullOrEmpty(name))
-                return;
-            if (!IpClass.netConfigDict.ContainsKey(name))
+            if (!TryGetSelectedScheme(out string name, out NetConfig existingScheme))
                 return;
 
-            NetConfig existingScheme = IpClass.netConfigDict[name];
             EditSchemeWindow editWindow = new EditSchemeWindow(existingScheme);
             if (editWindow.ShowDialog() == true)
             {
                 NetConfig updatedScheme = editWindow.Scheme;
-                IpClass.netConfigDict[name] = updatedScheme;
+                if (updatedScheme.Name != name)
+                {
+                    if (_netConfigDict.ContainsKey(updatedScheme.Name))
+                    {
+                        MessageBox.Show($"已存在名为 \"{updatedScheme.Name}\" 的方案，无法重命名！");
+                        return;
+                    }
+                    _netConfigDict.Remove(name);
+                }
+                _netConfigDict[updatedScheme.Name] = updatedScheme;
                 SaveConfig();
                 ReadConfig();
             }
@@ -1600,15 +1666,9 @@ namespace ipset
 
         private void FanAn_MenuItem_Refer_Click(object sender, EventArgs e)
         {
-            if (ListBox_FangAn.SelectedItem == null)
-                return;
-            string name = ListBox_FangAn.SelectedItem?.ToString();
-            if (string.IsNullOrEmpty(name))
-                return;
-            if (!IpClass.netConfigDict.ContainsKey(name))
+            if (!TryGetSelectedScheme(out _, out NetConfig config))
                 return;
 
-            NetConfig config = IpClass.netConfigDict[name];
             CheckBox_DHCP.IsChecked = false;
             TextBox_IP1.Text = config.IP1;
             TextBox_Mask1.Text = config.Mask1;
@@ -1617,17 +1677,13 @@ namespace ipset
             TextBox_DNS2.Text = config.DNS2;
             TextBox_IP2.Text = config.IP2;
             TextBox_Mask2.Text = config.Mask2;
-            if (config.IP2 != "" && config.Mask2 != "")
-                CheckBox_Enable2IP.IsChecked = true;
-            else
-                CheckBox_Enable2IP.IsChecked = false;
-            SetColor(Colors.Yellow, true);  //要写在后面，因为CheckBox_DHCP.IsChecked 和 CheckBox_Enable2IP 会触发ChangeUI()
+            CheckBox_Enable2IP.IsChecked = config.IP2 != "" && config.Mask2 != "";
+            SetColor(BrushYellow, true); // 写在后面，因为更改 CheckBox 会触发 ChangeUI()
         }
 
         private void FanAn_MenuItem_New_Click(object sender, EventArgs e)
         {
-            // 将当前主窗口显示的方案数据封装到NetConfig对象中
-            var defaultConfig = new NetConfig(string.Empty)
+            var defaultConfig = new NetConfig
             {
                 Name = "时间点:" + DateTime.Now.ToString(),
                 IP1 = TextBox_IP1.Text,
@@ -1635,16 +1691,20 @@ namespace ipset
                 Gateway = TextBox_GateWay.Text,
                 DNS1 = TextBox_DNS1.Text,
                 DNS2 = TextBox_DNS2.Text,
-                IP2 = TextBox_IP2.Text,
-                Mask2 = TextBox_Mask2.Text
+                IP2 = _use2Ip ? TextBox_IP2.Text.Trim() : "",
+                Mask2 = _use2Ip ? TextBox_Mask2.Text.Trim() : ""
             };
 
-            // 把当前数据传递给编辑窗口
             EditSchemeWindow editWindow = new EditSchemeWindow(defaultConfig);
             if (editWindow.ShowDialog() == true)
             {
                 NetConfig newScheme = editWindow.Scheme;
-                IpClass.netConfigDict.Add(newScheme.Name, newScheme);
+                if (_netConfigDict.ContainsKey(newScheme.Name))
+                {
+                    MessageBox.Show($"已存在名为 \"{newScheme.Name}\" 的方案，请更换名称！");
+                    return;
+                }
+                _netConfigDict.Add(newScheme.Name, newScheme);
                 SaveConfig();
                 ReadConfig();
             }
@@ -1652,39 +1712,20 @@ namespace ipset
 
         private void FanAn_MenuItem_Delete_Click(object sender, EventArgs e)
         {
-            if (ListBox_FangAn.SelectedItem == null)
-                return;
-            string name = ListBox_FangAn.SelectedItem?.ToString();
-            if (string.IsNullOrEmpty(name))
-                return;
-            if (!IpClass.netConfigDict.ContainsKey(name))
+            if (!TryGetSelectedScheme(out string name, out _))
                 return;
 
-            IpClass.netConfigDict.Remove(name);
+            _netConfigDict.Remove(name);
             SaveConfig();
             ReadConfig();
         }
 
         private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
         {
-            // 动态调整窗口高度以保持宽高比,故不需要定义窗口的高度,会用界面元素的高度填充
-            double newHeight = e.NewSize.Width / aspectRatio;
-            this.Height = newHeight;
-
-            // 获取窗口的外部尺寸
-            double windowWidth = this.Width;
-            double windowHeight = this.Height;
-
-            // 获取窗口的客户区尺寸
-            double viewWidth = MainViewbox.ActualWidth;
-            double viewtHeight = MainViewbox.ActualHeight;
-
-            // 获取窗口的客户区尺寸
-            double gridWidth = MainGrid.ActualWidth;
-            double gridHeight = MainGrid.ActualHeight;
-
-            // 输出尺寸信息
-            AddMessage($"程序宽:{windowWidth}, 高:{windowHeight}; 界面宽:{viewWidth}, 高:{viewtHeight}; 网格宽:{gridWidth}, 高:{gridHeight}");
+            // 动态调整窗口高度以保持宽高比
+            double newHeight = e.NewSize.Width / AspectRatio;
+            if (Math.Abs(this.Height - newHeight) > 0.5)
+                this.Height = newHeight;
         }
     }
 }
