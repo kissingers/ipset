@@ -167,7 +167,7 @@
                             UseLayoutRounding="True" />
                         <TextBox
                             x:Name="TextBox_MTU"
-                            Width="110"
+                            Width="40"
                             Height="25"
                             Margin="70,-25,0,0"
                             HorizontalAlignment="Left"
@@ -180,7 +180,7 @@
                             x:Name="Botton_ManualMTU"
                             Width="70"
                             Height="25"
-                            Margin="195,-25,0,0"
+                            Margin="115,-25,0,0"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Top"
                             Click="Botton_ManualMTU_Click"
@@ -190,7 +190,7 @@
                             x:Name="Botton_DefaultMTU"
                             Width="70"
                             Height="25"
-                            Margin="275,-25,0,0"
+                            Margin="195,-25,0,0"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Top"
                             Click="Botton_DefaultMTU_Click"
@@ -200,12 +200,23 @@
                             x:Name="Botton_Cping"
                             Width="70"
                             Height="25"
-                            Margin="355,-25,0,0"
+                            Margin="275,-25,0,0"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Top"
                             Background="#FF11F309"
                             Click="Botton_Cping_Click"
                             Content="Cping工具"
+                            UseLayoutRounding="True" />
+                        <Button
+                            x:Name="Botton_PortScan"
+                            Width="70"
+                            Height="25"
+                            Margin="355,-25,0,0"
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Top"
+                            Background="#FF11F309"
+                            Click="Botton_PortScan_Click"
+                            Content="端口扫描"
                             UseLayoutRounding="True" />
                     </StackPanel>
                 </Grid>

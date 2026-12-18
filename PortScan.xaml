@@ -1,0 +1,190 @@
+<Window
+    x:Class="myipset.PortScan"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="端口扫描工具"
+    Width="680"
+    SizeChanged="Window_SizeChanged"
+    UseLayoutRounding="True"
+    WindowStartupLocation="CenterScreen">
+    <Viewbox Stretch="Uniform">
+        <Grid Width="670" Height="376" UseLayoutRounding="True">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!--  顶部控制区  -->
+            <StackPanel Grid.Row="0" Margin="5,5,5,3" UseLayoutRounding="True">
+                <!--  第一行：开始按钮、IP、端口、导出  -->
+                <StackPanel Orientation="Horizontal" UseLayoutRounding="True">
+                    <Button
+                        x:Name="ButtonStartScan"
+                        Width="72"
+                        Height="22"
+                        Margin="0,0,6,0"
+                        Click="ButtonStartScan_Click"
+                        Content="开始扫描"
+                        UseLayoutRounding="True" />
+                    <TextBlock
+                        VerticalAlignment="Center"
+                        Text="IP:"
+                        UseLayoutRounding="True" />
+                    <TextBox
+                        x:Name="TextBoxTargetIp"
+                        Width="175"
+                        Height="22"
+                        Margin="3,0,8,0"
+                        FontSize="12"
+                        GotFocus="InputBox_GotFocus"
+                        LostFocus="InputBox_LostFocus"
+                        ToolTipService.InitialShowDelay="0"
+                        ToolTipService.Placement="Bottom"
+                        ToolTipService.ShowDuration="15000"
+                        UseLayoutRounding="True">
+                        <TextBox.ToolTip>
+                            <ToolTip Placement="Bottom">
+                                <TextBlock Text="支持格式：&#x0a;1. 单个IP：192.168.1.10&#x0a;2. 多个IP(逗号/空格)：192.168.1.10, 192.168.1.20&#x0a;3. 连续范围：192.168.1.1-50 或 192.168.1.1-192.168.1.50&#x0a;4. 网段CIDR：192.168.1.0/24&#x0a;以上格式可用逗号混合输入" />
+                            </ToolTip>
+                        </TextBox.ToolTip>
+                    </TextBox>
+                    <TextBlock
+                        x:Name="TextBlockPortLabel"
+                        VerticalAlignment="Center"
+                        Text="TCP端口:"
+                        UseLayoutRounding="True" />
+                    <TextBox
+                        x:Name="TextBoxTargetPorts"
+                        Width="230"
+                        Height="22"
+                        Margin="3,0,8,0"
+                        FontSize="12"
+                        GotFocus="InputBox_GotFocus"
+                        LostFocus="InputBox_LostFocus"
+                        Text="22,80,135,139,443,445,1433,1521,3306,3389,5432,6379,8080"
+                        ToolTipService.InitialShowDelay="0"
+                        ToolTipService.Placement="Bottom"
+                        ToolTipService.ShowDuration="15000"
+                        UseLayoutRounding="True">
+                        <TextBox.ToolTip>
+                            <ToolTip Placement="Bottom">
+                                <TextBlock Text="支持格式（1~65535）：&#x0a;1. 单个端口：80&#x0a;2. 多个端口(逗号/空格)：22,80,443,3389&#x0a;3. 连续范围：1-1024 或 8000-8090&#x0a;可混合输入，如：22,80,8000-8090" />
+                            </ToolTip>
+                        </TextBox.ToolTip>
+                    </TextBox>
+                    <Button
+                        x:Name="ButtonExportCsv"
+                        Width="72"
+                        Height="22"
+                        Margin="0"
+                        Click="ButtonExportCsv_Click"
+                        Content="导出结果"
+                        UseLayoutRounding="True" />
+                </StackPanel>
+
+                <!--  第二行：间隔、超时、乱序开关、UDP开关、状态  -->
+                <StackPanel Margin="0,4,0,2" Orientation="Horizontal" UseLayoutRounding="True">
+                    <TextBlock
+                        VerticalAlignment="Center"
+                        Text="间隔(ms):"
+                        UseLayoutRounding="True" />
+                    <TextBox
+                        x:Name="TextBoxDelay"
+                        Width="40"
+                        Height="20"
+                        Margin="3,0,8,0"
+                        FontSize="12"
+                        Text="15"
+                        ToolTip="相邻两次发包间隔(毫秒)，增大可降低防火墙拦截"
+                        UseLayoutRounding="True" />
+                    <TextBlock
+                        VerticalAlignment="Center"
+                        Text="超时(ms):"
+                        UseLayoutRounding="True" />
+                    <TextBox
+                        x:Name="TextBoxTimeout"
+                        Width="40"
+                        Height="20"
+                        Margin="3,0,10,0"
+                        FontSize="12"
+                        Text="600"
+                        ToolTip="单次探测超时(毫秒)，TCP建议&lt;=800以减少内核SYN重传数据包"
+                        UseLayoutRounding="True" />
+                    <CheckBox
+                        x:Name="CheckBoxShuffle"
+                        Margin="0,0,10,0"
+                        VerticalAlignment="Center"
+                        Content="乱序扫描"
+                        IsChecked="True"
+                        ToolTip="打乱IP与端口探测顺序，降低连续扫描被防火墙拦截的概率"
+                        UseLayoutRounding="True" />
+                    <CheckBox
+                        x:Name="CheckBoxUdp"
+                        Margin="0,0,10,0"
+                        VerticalAlignment="Center"
+                        Checked="CheckBoxUdp_Changed"
+                        Content="UDP扫描"
+                        ToolTip="勾选后按UDP常见协议专用载荷探测（可切换已知端口列表），未勾选为TCP扫描"
+                        Unchecked="CheckBoxUdp_Changed"
+                        UseLayoutRounding="True" />
+                    <CheckBox
+                        x:Name="CheckBoxShowUdpFiltered"
+                        Margin="0,0,10,0"
+                        VerticalAlignment="Center"
+                        Content="含未知无响应"
+                        ToolTip="非内置协议的未知UDP端口若未收到ICMP关闭回包，勾选后显示为“开放|过滤”"
+                        Visibility="Collapsed"
+                        UseLayoutRounding="True" />
+                    <TextBlock
+                        x:Name="TextBlockStatus"
+                        VerticalAlignment="Center"
+                        Foreground="#FF333333"
+                        Text="就绪（仅呈现开放端口）"
+                        UseLayoutRounding="True" />
+                </StackPanel>
+            </StackPanel>
+
+            <!--  结果表格（按IP关联排序，仅呈现开放端口）  -->
+            <DataGrid
+                x:Name="DataGridResults"
+                Grid.Row="1"
+                Margin="5,2,5,5"
+                AutoGenerateColumns="False"
+                CanUserAddRows="False"
+                HeadersVisibility="Column"
+                IsReadOnly="True"
+                UseLayoutRounding="True"
+                VerticalScrollBarVisibility="Visible">
+                <DataGrid.Columns>
+                    <DataGridTextColumn
+                        Width="130"
+                        Binding="{Binding IP}"
+                        Header="目标IP" />
+                    <DataGridTextColumn
+                        Width="75"
+                        Binding="{Binding Port}"
+                        Header="开放端口" />
+                    <DataGridTextColumn
+                        Width="85"
+                        Binding="{Binding StatusText}"
+                        Header="状态">
+                        <DataGridTextColumn.ElementStyle>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Foreground" Value="{Binding StatusBrush}" />
+                                <Setter Property="FontWeight" Value="Bold" />
+                            </Style>
+                        </DataGridTextColumn.ElementStyle>
+                    </DataGridTextColumn>
+                    <DataGridTextColumn
+                        Width="75"
+                        Binding="{Binding ElapsedText}"
+                        Header="耗时" />
+                    <DataGridTextColumn
+                        Width="*"
+                        Binding="{Binding ServiceName}"
+                        Header="常见服务 / 探测详情" />
+                </DataGrid.Columns>
+            </DataGrid>
+        </Grid>
+    </Viewbox>
+</Window>

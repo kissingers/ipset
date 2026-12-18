@@ -248,6 +248,11 @@ namespace myipset
         [DllImport("winmm.dll", ExactSpelling = true)]
         private static extern uint timeEndPeriod(uint uPeriod);
 
+        private void LogToMain(string msg)
+        {
+            (this.Owner as ipset.MainWindow ?? Application.Current?.MainWindow as ipset.MainWindow)?.AddMessage(msg);
+        }
+
         private async void ButtonStartPing_Click(object sender, RoutedEventArgs e)
         {
             // 取消上一次扫描
@@ -348,7 +353,13 @@ namespace myipset
                 }
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) { MessageBox.Show($"扫描异常: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                string detail = ex.InnerException != null
+                    ? $"{ex.GetType().Name}: {ex.Message} ({ex.InnerException.GetType().Name}: {ex.InnerException.Message})"
+                    : $"{ex.GetType().Name}: {ex.Message}";
+                LogToMain($"[群Ping扫描异常] 网段={prefix}.x -> {detail}");
+            }
             finally
             {
                 try { await Task.WhenAll(pingTasks); } catch { }
@@ -386,21 +397,30 @@ namespace myipset
                     }
                 }
                 catch (PingException) { }
-                catch (TaskCanceledException) { return; }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex)
+                {
+                    LogToMain($"[群Ping探测异常] {targetIp} -> {ex.GetType().Name}: {ex.Message}");
+                    return;
+                }
 
                 if (token.IsCancellationRequested) return;
 
-                await Dispatcher.InvokeAsync(() =>
+                try
                 {
-                    if (token.IsCancellationRequested || idx >= results.Count) return;
-                    var item = results[idx];
-                    if (reply?.Status == IPStatus.Success)
+                    await Dispatcher.InvokeAsync(() =>
                     {
-                        long rt = reply.RoundtripTime;
-                        item.Color = rt < 10 ? BrushLime : rt < 100 ? BrushYellow : rt < 1000 ? BrushOrange : BrushOrangeRed;
-                        item.ToolTip = $"{rt} ms";
-                    }
-                }, DispatcherPriority.Background);
+                        if (token.IsCancellationRequested || idx >= results.Count) return;
+                        var item = results[idx];
+                        if (reply?.Status == IPStatus.Success)
+                        {
+                            long rt = reply.RoundtripTime;
+                            item.Color = rt < 10 ? BrushLime : rt < 100 ? BrushYellow : rt < 1000 ? BrushOrange : BrushOrangeRed;
+                            item.ToolTip = $"{rt} ms";
+                        }
+                    }, DispatcherPriority.Background);
+                }
+                catch (OperationCanceledException) { }
             }
             finally { semaphore.Release(); }
         }

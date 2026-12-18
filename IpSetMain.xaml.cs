@@ -1452,6 +1452,17 @@ namespace ipset
             cpingWindow.ShowDialog();
         }
 
+        private void Botton_PortScan_Click(object sender, RoutedEventArgs e)
+        {
+            PortScan portScanWindow = new PortScan
+            {
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner
+            };
+            portScanWindow.TextBoxTargetIp.Text = TextBox_IP1.Text;
+            portScanWindow.ShowDialog();
+        }
+
         private async void CheckBox_VirtualCard_Checked(object sender, RoutedEventArgs e)
         {
             _showVirtualCard = true;

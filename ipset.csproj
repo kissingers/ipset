@@ -80,7 +80,14 @@
     <Compile Include="CPing.xaml.cs">
       <DependentUpon>CPing.xaml</DependentUpon>
     </Compile>
+    <Compile Include="PortScan.xaml.cs">
+      <DependentUpon>PortScan.xaml</DependentUpon>
+    </Compile>
     <Page Include="CPing.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="PortScan.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
