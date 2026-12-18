@@ -1,10 +1,8 @@
-﻿using Microsoft.Win32;
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -25,19 +23,12 @@ namespace myipset
         private CancellationTokenSource _cts;
         private readonly double aspectRatio = 16.0 / 9;
         private readonly Brush BackColor = Brushes.WhiteSmoke;
-        private static readonly Brush BrushLime = CreateFrozenBrush(Colors.Lime);
-        private static readonly Brush BrushYellow = CreateFrozenBrush(Colors.Yellow);
-        private static readonly Brush BrushOrange = CreateFrozenBrush(Colors.Orange);
-        private static readonly Brush BrushOrangeRed = CreateFrozenBrush(Colors.OrangeRed);
+        private static readonly Brush BrushLime = UiHelper.CreateFrozenBrush(Colors.Lime);
+        private static readonly Brush BrushYellow = UiHelper.CreateFrozenBrush(Colors.Yellow);
+        private static readonly Brush BrushOrange = UiHelper.CreateFrozenBrush(Colors.Orange);
+        private static readonly Brush BrushOrangeRed = UiHelper.CreateFrozenBrush(Colors.OrangeRed);
         private string _lastIpText;
         public ObservableCollection<PingResult> PingResults { get; set; }
-
-        private static Brush CreateFrozenBrush(Color color)
-        {
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
-            return brush;
-        }
 
         public CPing()
         {
@@ -46,11 +37,12 @@ namespace myipset
             ItemsControlCping.ItemsSource = PingResults;
             try
             {
+                UiHelper.BindFocusToolTips(this, TextBoxCping, ComboBoxDelay);
                 TextBoxCping.LostFocus += (s, e) => SyncDelayIfIpChanged();
                 TextBoxCping.KeyDown += (s, e) => { if (e.Key == Key.Enter) SyncDelayIfIpChanged(); };
-                this.Loaded += (s, e) => UpdateDelayTextBox();
+                this.Loaded += (s, e) => UpdateDelaySelector();
                 this.PreviewMouseDown += Window_PreviewMouseDown;
-                UpdateDelayTextBox();
+                UpdateDelaySelector();
                 _lastIpText = TextBoxCping.Text?.Trim();
             }
             catch { }
@@ -71,7 +63,7 @@ namespace myipset
                 var current = TextBoxCping.Text?.Trim();
                 if (string.IsNullOrEmpty(_lastIpText) || !_lastIpText.Equals(current))
                 {
-                    UpdateDelayTextBox();
+                    UpdateDelaySelector();
                     _lastIpText = current;
                 }
             }
@@ -94,8 +86,8 @@ namespace myipset
             catch { }
         }
 
-        // Update TextBoxDelay to show default inter-delay according to current TextBoxCping value
-        private void UpdateDelayTextBox()
+        // Update ComboBoxDelay to select default recommended inter-delay according to current TextBoxCping value
+        private void UpdateDelaySelector()
         {
             try
             {
@@ -107,10 +99,9 @@ namespace myipset
                     if (match != null)
                         def = match.Item1.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 100 : 25;
                 }
-                TextBoxDelay.Text = def.ToString();
-                TextBoxDelay.ToolTip = "扫描延时 毫秒";
-                System.Windows.Controls.ToolTipService.SetInitialShowDelay(TextBoxDelay, 0);
-                System.Windows.Controls.ToolTipService.SetShowDuration(TextBoxDelay, 5000);
+                string val = def.ToString();
+                ComboBoxDelay.SelectedValue = val;
+                ComboBoxDelay.Text = val;
             }
             catch { }
         }
@@ -168,17 +159,12 @@ namespace myipset
             return null;
         }
 
-        private static uint IpToUInt32(IPAddress addr)
-        {
-            byte[] b = addr.GetAddressBytes();
-            return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
-        }
-
-        private static List<int> BuildScanIndices(
+        public static List<int> BuildScanIndices(
             string prefix,
             NetworkInterface matchedNic,
             UnicastIPAddressInformation matchedUnicast,
-            ObservableCollection<PingResult> results)
+            ObservableCollection<PingResult> results,
+            bool shuffle = true)
         {
             var indices = new List<int>(256);
 
@@ -190,8 +176,8 @@ namespace myipset
 
             if (hasSubnet)
             {
-                uint maskVal = IpToUInt32(matchedUnicast.IPv4Mask);
-                uint localVal = IpToUInt32(matchedUnicast.Address);
+                uint maskVal = NetValidation.IpToUInt32(matchedUnicast.IPv4Mask);
+                uint localVal = NetValidation.IpToUInt32(matchedUnicast.Address);
                 uint hostMask = ~maskVal;
                 if (hostMask > 1) // /30 及以上网段才存在传统网络地址与广播地址
                 {
@@ -207,11 +193,11 @@ namespace myipset
                 foreach (var uni in matchedNic.GetIPProperties().UnicastAddresses)
                 {
                     if (uni.Address != null && uni.Address.AddressFamily == AddressFamily.InterNetwork)
-                        localIps.Add(IpToUInt32(uni.Address));
+                        localIps.Add(NetValidation.IpToUInt32(uni.Address));
                 }
             }
 
-            uint prefixBase = IpToUInt32(IPAddress.Parse(prefix + ".0"));
+            uint prefixBase = NetValidation.IpToUInt32(IPAddress.Parse(prefix + ".0"));
             for (int i = 0; i < 256; i++)
             {
                 uint ipVal = prefixBase | (uint)i;
@@ -231,30 +217,14 @@ namespace myipset
             }
 
             // Fisher-Yates 洗牌乱序，避免连续递增扫描触发防火墙/交换机特征拦截
-            var rng = new Random();
-            for (int i = indices.Count - 1; i > 0; i--)
-            {
-                int j = rng.Next(i + 1);
-                int tmp = indices[i];
-                indices[i] = indices[j];
-                indices[j] = tmp;
-            }
+            if (shuffle)
+                UiHelper.Shuffle(indices);
             return indices;
-        }
-
-        [DllImport("winmm.dll", ExactSpelling = true)]
-        private static extern uint timeBeginPeriod(uint uPeriod);
-
-        [DllImport("winmm.dll", ExactSpelling = true)]
-        private static extern uint timeEndPeriod(uint uPeriod);
-
-        private void LogToMain(string msg)
-        {
-            (this.Owner as ipset.MainWindow ?? Application.Current?.MainWindow as ipset.MainWindow)?.AddMessage(msg);
         }
 
         private async void ButtonStartPing_Click(object sender, RoutedEventArgs e)
         {
+            UiHelper.CloseToolTips(TextBoxCping, ComboBoxDelay);
             // 取消上一次扫描
             _cts?.Cancel();
             _cts?.Dispose();
@@ -287,22 +257,24 @@ namespace myipset
             HashSet<int> targetIfIndices = matchInfo?.Item3;
             bool sameNetwork = matchedNic != null;
 
+            bool shuffle = CheckBoxShuffle.IsChecked == true;
             TextBoxCping.Background = sameNetwork ? Brushes.LightGreen : Brushes.LightSalmon;
             ButtonStartPing.Content = "正在群ping...";
             ButtonStartPing.IsEnabled = false;
             ButtonSaveMac.IsEnabled = false;
-            TextBoxDelay.IsEnabled = false;
+            ComboBoxDelay.IsEnabled = false;
+            CheckBoxShuffle.IsEnabled = false;
 
-            int interDelay = int.TryParse(TextBoxDelay.Text, out int userDelay) && userDelay > 0 ? userDelay : 5;
+            int interDelay = int.TryParse(ComboBoxDelay.Text, out int userDelay) && userDelay > 0 ? userDelay : 5;
             // 按超时(1600ms)/间隔动态预留足够并发槽，避免发包循环因等待离线超时而被迫拖慢
             int maxConcurrency = Math.Max(64, Math.Min(256, 2000 / Math.Max(1, interDelay)));
             var semaphore = new SemaphoreSlim(maxConcurrency);
             var pingTasks = new List<Task>(256);
-            bool timerBoosted = timeBeginPeriod(1) == 0;
+            bool timerBoosted = UiHelper.TimeBeginPeriod(1) == 0;
 
             try
             {
-                List<int> scanIndices = BuildScanIndices(prefix, matchedNic, matchedUnicast, results);
+                List<int> scanIndices = BuildScanIndices(prefix, matchedNic, matchedUnicast, results, shuffle);
 
                 // 先吸收本机已有同网段 ARP 缓存，防止长时间扫描过程中早期缓存老化丢失
                 if (sameNetwork)
@@ -310,7 +282,6 @@ namespace myipset
 
                 // 相对间隔均匀发包 + ±20% 随机抖动，彻底避免绝对追赶造成的脉冲攒批突发
                 var jitterRng = new Random();
-                int jitterSpan = Math.Max(0, interDelay / 5);
                 var arpWatch = Stopwatch.StartNew();
 
                 for (int k = 0; k < scanIndices.Count; k++)
@@ -330,10 +301,7 @@ namespace myipset
 
                     if (k < scanIndices.Count - 1)
                     {
-                        int delay = jitterSpan > 0
-                            ? Math.Max(1, interDelay + jitterRng.Next(-jitterSpan, jitterSpan + 1))
-                            : interDelay;
-                        try { await Task.Delay(delay, token); }
+                        try { await Task.Delay(UiHelper.NextJitterDelay(interDelay, jitterRng), token); }
                         catch (TaskCanceledException) { break; }
                     }
                 }
@@ -355,16 +323,13 @@ namespace myipset
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                string detail = ex.InnerException != null
-                    ? $"{ex.GetType().Name}: {ex.Message} ({ex.InnerException.GetType().Name}: {ex.InnerException.Message})"
-                    : $"{ex.GetType().Name}: {ex.Message}";
-                LogToMain($"[群Ping扫描异常] 网段={prefix}.x -> {detail}");
+                UiHelper.LogToMain(this, $"[群Ping扫描异常] 网段={prefix}.x -> {UiHelper.FormatException(ex)}");
             }
             finally
             {
                 try { await Task.WhenAll(pingTasks); } catch { }
                 if (timerBoosted)
-                    timeEndPeriod(1);
+                    UiHelper.TimeEndPeriod(1);
                 semaphore.Dispose();
             }
 
@@ -377,7 +342,8 @@ namespace myipset
                 ButtonStartPing.Content = "开始群ping";
                 ButtonStartPing.IsEnabled = true;
                 ButtonSaveMac.IsEnabled = true;
-                TextBoxDelay.IsEnabled = true;
+                ComboBoxDelay.IsEnabled = true;
+                CheckBoxShuffle.IsEnabled = true;
             }
         }
 
@@ -400,7 +366,7 @@ namespace myipset
                 catch (OperationCanceledException) { return; }
                 catch (Exception ex)
                 {
-                    LogToMain($"[群Ping探测异常] {targetIp} -> {ex.GetType().Name}: {ex.Message}");
+                    UiHelper.LogToMain(this, $"[群Ping探测异常] {targetIp} -> {ex.GetType().Name}: {ex.Message}");
                     return;
                 }
 
@@ -510,39 +476,18 @@ namespace myipset
 
         private void ButtonSaveMac_Click(object sender, RoutedEventArgs e)
         {
-            SaveFileDialog sfd = new SaveFileDialog
+            var sb = new StringBuilder();
+            foreach (var pr in PingResults)
             {
-                Filter = "CSV文件 (*.csv)|*.csv|所有文件 (*.*)|*.*",
-                Title = "保存IP/MAC表",
-                RestoreDirectory = true
-            };
-            if (sfd.ShowDialog() == true)
-            {
-                try
-                {
-                    StringBuilder sb = new StringBuilder();
-                    foreach (var pr in PingResults)
-                    {
-                        if (!string.IsNullOrEmpty(pr.MAC))
-                        {
-                            sb.AppendLine($"{pr.FullIP},{pr.MAC}");
-                        }
-                    }
-                    File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
-                    MessageBox.Show("保存成功！", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"保存失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+                if (!string.IsNullOrEmpty(pr.MAC))
+                    sb.AppendLine($"{pr.FullIP},{pr.MAC}");
             }
+            UiHelper.ExportCsv("保存IP/MAC表", sb.ToString(), "保存");
         }
 
         private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
         {
-            double newHeight = e.NewSize.Width / aspectRatio;
-            if (Math.Abs(this.Height - newHeight) > 0.5)
-                this.Height = newHeight;
+            UiHelper.KeepAspectRatio(this, e, aspectRatio);
         }
     }
 

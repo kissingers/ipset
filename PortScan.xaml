@@ -36,9 +36,6 @@
                         Height="22"
                         Margin="3,0,8,0"
                         FontSize="12"
-                        GotFocus="InputBox_GotFocus"
-                        LostFocus="InputBox_LostFocus"
-                        ToolTipService.InitialShowDelay="0"
                         ToolTipService.Placement="Bottom"
                         ToolTipService.ShowDuration="15000"
                         UseLayoutRounding="True">
@@ -59,10 +56,7 @@
                         Height="22"
                         Margin="3,0,8,0"
                         FontSize="12"
-                        GotFocus="InputBox_GotFocus"
-                        LostFocus="InputBox_LostFocus"
                         Text="22,80,135,139,443,445,1433,1521,3306,3389,5432,6379,8080"
-                        ToolTipService.InitialShowDelay="0"
                         ToolTipService.Placement="Bottom"
                         ToolTipService.ShowDuration="15000"
                         UseLayoutRounding="True">

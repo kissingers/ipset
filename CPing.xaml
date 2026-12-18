@@ -3,7 +3,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="群Ping工具"
-    Width="680"
+    Width="740"
     SizeChanged="Window_SizeChanged"
     UseLayoutRounding="True"
     WindowStartupLocation="CenterScreen">
@@ -39,6 +39,7 @@
                     HorizontalAlignment="Left"
                     Click="ButtonStartPing_Click"
                     Content="开始群ping"
+                    ToolTip="如需要获取更精确的结果，可多检查几次"
                     UseLayoutRounding="True" />
                 <TextBox
                     x:Name="TextBoxCping"
@@ -48,21 +49,46 @@
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     FontSize="13"
-                    UseLayoutRounding="True" />
+                    ToolTipService.Placement="Bottom"
+                    ToolTipService.ShowDuration="15000"
+                    UseLayoutRounding="True">
+                    <TextBox.ToolTip>
+                        <ToolTip Placement="Bottom">
+                            <TextBlock Text="输入任意 IPv4 地址（将扫描其所在 C 段 .0~.255）：&#x0a;例如：192.168.1.1（默认自动带出当前选中网卡 IP）&#x0a;说明：&#x0a;• 同网段（绿底）：自动跳过本机/网络/广播地址，并获取 MAC 地址&#x0a;• 跨网段（橙红底）：仅做 ICMP 探测，跨网段无法获取 MAC 地址&#x0a;建议：需要获取 MAC 地址时请填写与本机网卡同网段的 IP" />
+                        </ToolTip>
+                    </TextBox.ToolTip>
+                </TextBox>
 
-                <TextBox
-                    x:Name="TextBoxDelay"
-                    Width="35"
+                <ComboBox
+                    x:Name="ComboBoxDelay"
+                    Width="52"
                     Height="20"
                     Margin="190,-20,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     FontSize="13"
-                    UseLayoutRounding="True" />
+                    IsEditable="True"
+                    SelectedValuePath="Content"
+                    ToolTipService.Placement="Bottom"
+                    ToolTipService.ShowDuration="15000"
+                    UseLayoutRounding="True">
+                    <ComboBox.ToolTip>
+                        <ToolTip Placement="Bottom">
+                            <TextBlock Text="相邻两次发包间隔（毫秒，可下拉选择或手动输入，切换 IP 时自动选中建议值）：&#x0a;发包时会附带 ±20% 随机抖动，增大可降低交换机/防火墙拦截&#x0a;建议值：&#x0a;• 有线网卡（同网段）：25 ms（丢包或被拦截可调至 50~100 ms）&#x0a;• 无线 Wi-Fi（同网段）：100 ms（无线易丢包/限速，严重时建议 150~200 ms）&#x0a;• 跨网段探测（无 MAC）：5 ms（支持 &gt;=1 ms，无效或 &lt;=0 时默认 5 ms）" />
+                        </ToolTip>
+                    </ComboBox.ToolTip>
+                    <ComboBoxItem Content="5" />
+                    <ComboBoxItem Content="10" />
+                    <ComboBoxItem Content="25" />
+                    <ComboBoxItem Content="50" />
+                    <ComboBoxItem Content="100" />
+                    <ComboBoxItem Content="150" />
+                    <ComboBoxItem Content="200" />
+                </ComboBox>
 
                 <TextBlock
                     Width="50"
-                    Margin="230,-18,0,0"
+                    Margin="248,-18,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Background="Lime"
@@ -72,7 +98,7 @@
 
                 <TextBlock
                     Width="50"
-                    Margin="285,-18,0,0"
+                    Margin="303,-18,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Background="Yellow"
@@ -82,7 +108,7 @@
 
                 <TextBlock
                     Width="50"
-                    Margin="340,-18,0,0"
+                    Margin="358,-18,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Background="Orange"
@@ -92,7 +118,7 @@
 
                 <TextBlock
                     Width="50"
-                    Margin="395,-18,0,0"
+                    Margin="413,-18,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Background="OrangeRed"
@@ -102,18 +128,27 @@
 
                 <TextBlock
                     Width="50"
-                    Margin="450,-18,0,0"
+                    Margin="468,-18,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Background="Fuchsia"
                     Text=" 禁ping"
                     TextAlignment="Center"
                     UseLayoutRounding="True" />
+                <CheckBox
+                    x:Name="CheckBoxShuffle"
+                    Margin="526,-18,0,0"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    Content="乱序"
+                    IsChecked="True"
+                    ToolTip="开启后打乱探测顺序，降低防火墙/交换机拦截；关闭则按顺序探测"
+                    UseLayoutRounding="True" />
                 <Button
                     x:Name="ButtonSaveMac"
                     Width="100"
                     Height="20"
-                    Margin="524,-20,0,0"
+                    Margin="580,-20,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Top"
                     Click="ButtonSaveMac_Click"
@@ -165,7 +200,7 @@
                 x:Name="DataGridMAC"
                 Grid.Row="1"
                 Grid.Column="1"
-                Width="235"
+                Width="280"
                 Height="294"
                 Margin="3,3,3,3"
                 HorizontalAlignment="Left"
@@ -184,7 +219,7 @@
                         Binding="{Binding FullIP}"
                         Header="IP" />
                     <DataGridTextColumn
-                        Width="116"
+                        Width="161"
                         Binding="{Binding MAC}"
                         Header="MAC" />
                 </DataGrid.Columns>

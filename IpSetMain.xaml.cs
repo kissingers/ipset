@@ -31,12 +31,12 @@ namespace ipset
         private static readonly string[] PhysicalBusPrefixes = { "PCI\\", "USB\\", "ACPI\\", "IDE\\", "SCSI\\" };
         private static readonly Regex MacRegex = new Regex(@"^(?!0{12}$)([0-9a-f][02468ace])(?:[0-9a-f]{2}){5}$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        private static readonly Brush BrushGreen = CreateFrozenBrush(Color.FromRgb(0, 128, 0));
-        private static readonly Brush BrushRed = CreateFrozenBrush(Color.FromRgb(128, 0, 0));
-        private static readonly Brush BrushDhcpConnected = CreateFrozenBrush(Color.FromRgb(128, 255, 128));
-        private static readonly Brush BrushDisconnected = CreateFrozenBrush(Color.FromRgb(255, 128, 128));
-        private static readonly Brush BrushWhite = CreateFrozenBrush(Color.FromRgb(255, 255, 255));
-        private static readonly Brush BrushYellow = CreateFrozenBrush(Colors.Yellow);
+        private static readonly Brush BrushGreen = UiHelper.CreateFrozenBrush(Color.FromRgb(0, 128, 0));
+        private static readonly Brush BrushRed = UiHelper.CreateFrozenBrush(Color.FromRgb(128, 0, 0));
+        private static readonly Brush BrushDhcpConnected = UiHelper.CreateFrozenBrush(Color.FromRgb(128, 255, 128));
+        private static readonly Brush BrushDisconnected = UiHelper.CreateFrozenBrush(Color.FromRgb(255, 128, 128));
+        private static readonly Brush BrushWhite = UiHelper.CreateFrozenBrush(Color.FromRgb(255, 255, 255));
+        private static readonly Brush BrushYellow = UiHelper.CreateFrozenBrush(Colors.Yellow);
 
         private readonly List<string[]> _historyRecords = new List<string[]>();
         private int _historyCurrentIndex = 0;
@@ -78,13 +78,6 @@ namespace ipset
 
         [DllImport("iphlpapi.dll", ExactSpelling = true)]
         private static extern void FreeMibTable(IntPtr memory);
-
-        private static Brush CreateFrozenBrush(Color color)
-        {
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
-            return brush;
-        }
 
         public MainWindow()
         {
@@ -1734,9 +1727,7 @@ namespace ipset
         private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
         {
             // 动态调整窗口高度以保持宽高比
-            double newHeight = e.NewSize.Width / AspectRatio;
-            if (Math.Abs(this.Height - newHeight) > 0.5)
-                this.Height = newHeight;
+            UiHelper.KeepAspectRatio(this, e, AspectRatio);
         }
     }
 }

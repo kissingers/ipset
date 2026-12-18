@@ -1,7 +1,15 @@
-﻿using System.Collections.Generic;
+﻿using Microsoft.Win32;
+using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 
 namespace myipset
 {
@@ -28,14 +36,19 @@ namespace myipset
             return true;
         }
 
+        public static uint IpToUInt32(IPAddress addr)
+        {
+            byte[] b = addr.GetAddressBytes();
+            return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+        }
+
         public static bool IsValidMask(string mask)
         {
             if (string.IsNullOrWhiteSpace(mask))
                 return false;
             if (!IPAddress.TryParse(mask.Trim(), out IPAddress subnet) || subnet.AddressFamily != AddressFamily.InterNetwork)
                 return false;
-            byte[] bytes = subnet.GetAddressBytes();
-            uint maskValue = ((uint)bytes[0] << 24) | ((uint)bytes[1] << 16) | ((uint)bytes[2] << 8) | bytes[3];
+            uint maskValue = IpToUInt32(subnet);
             if (maskValue == 0)
                 return false;
             // 连续高位1后全为0等价于 (~maskValue + 1) 是2的幂
@@ -153,6 +166,143 @@ namespace myipset
         public string Writebackfile()
         {
             return string.Join("#", Name, IP1, Mask1, Gateway, DNS1, DNS2, IP2, Mask2) + "|";
+        }
+    }
+
+    public static class UiHelper
+    {
+        static UiHelper()
+        {
+            // 全局统一悬停 700ms 后弹出提示且不触发相邻连续快显，避免鼠标常规划过误触
+            try
+            {
+                ToolTipService.InitialShowDelayProperty.OverrideMetadata(
+                    typeof(FrameworkElement), new FrameworkPropertyMetadata(700));
+                ToolTipService.BetweenShowDelayProperty.OverrideMetadata(
+                    typeof(FrameworkElement), new FrameworkPropertyMetadata(0));
+            }
+            catch { }
+        }
+
+        [DllImport("winmm.dll", ExactSpelling = true, EntryPoint = "timeBeginPeriod")]
+        public static extern uint TimeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", ExactSpelling = true, EntryPoint = "timeEndPeriod")]
+        public static extern uint TimeEndPeriod(uint uPeriod);
+
+        public static Brush CreateFrozenBrush(Color color)
+        {
+            var brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
+
+        public static void KeepAspectRatio(Window window, SizeChangedEventArgs e, double aspectRatio)
+        {
+            double newHeight = e.NewSize.Width / aspectRatio;
+            if (Math.Abs(window.Height - newHeight) > 0.5)
+                window.Height = newHeight;
+        }
+
+        public static void LogToMain(Window child, string msg)
+        {
+            (child?.Owner as ipset.MainWindow ?? Application.Current?.MainWindow as ipset.MainWindow)?.AddMessage(msg);
+        }
+
+        public static string FormatException(Exception ex)
+        {
+            return ex.InnerException != null
+                ? $"{ex.GetType().Name}: {ex.Message} ({ex.InnerException.GetType().Name}: {ex.InnerException.Message})"
+                : $"{ex.GetType().Name}: {ex.Message}";
+        }
+
+        public static void Shuffle<T>(IList<T> list)
+        {
+            var rng = new Random();
+            for (int i = list.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                T tmp = list[i];
+                list[i] = list[j];
+                list[j] = tmp;
+            }
+        }
+
+        public static int NextJitterDelay(int baseDelayMs, Random rng)
+        {
+            int span = baseDelayMs / 5;
+            return span > 0 ? Math.Max(1, baseDelayMs + rng.Next(-span, span + 1)) : baseDelayMs;
+        }
+
+        public static void ExportCsv(string title, string content, string actionVerb)
+        {
+            var sfd = new SaveFileDialog
+            {
+                Filter = "CSV文件 (*.csv)|*.csv|所有文件 (*.*)|*.*",
+                Title = title,
+                RestoreDirectory = true
+            };
+            if (sfd.ShowDialog() != true)
+                return;
+
+            try
+            {
+                File.WriteAllText(sfd.FileName, content, Encoding.UTF8);
+                MessageBox.Show($"{actionVerb}成功！", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"{actionVerb}失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        public static void BindFocusToolTips(Window window, params Control[] controls)
+        {
+            if (window == null || controls == null || controls.Length == 0)
+                return;
+
+            void CloseAll() => CloseToolTips(controls);
+            window.LocationChanged += (s, e) => CloseAll();
+            window.Closed += (s, e) => CloseAll();
+
+            foreach (Control ctrl in controls)
+            {
+                if (ctrl == null) continue;
+                ctrl.GotFocus += (s, e) =>
+                {
+                    if (ctrl is ComboBox cb && cb.IsDropDownOpen)
+                        return;
+                    if (ctrl.ToolTip is ToolTip tip)
+                    {
+                        tip.PlacementTarget = ctrl;
+                        tip.Placement = PlacementMode.Bottom;
+                        tip.IsOpen = true;
+                    }
+                };
+                ctrl.LostFocus += (s, e) =>
+                {
+                    if (ctrl.ToolTip is ToolTip tip)
+                        tip.IsOpen = false;
+                };
+                if (ctrl is ComboBox combo)
+                {
+                    combo.DropDownOpened += (s, e) =>
+                    {
+                        if (combo.ToolTip is ToolTip tip)
+                            tip.IsOpen = false;
+                    };
+                }
+            }
+        }
+
+        public static void CloseToolTips(params Control[] controls)
+        {
+            if (controls == null) return;
+            foreach (Control ctrl in controls)
+            {
+                if (ctrl?.ToolTip is ToolTip tip)
+                    tip.IsOpen = false;
+            }
         }
     }
 }

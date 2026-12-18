@@ -1,18 +1,13 @@
-using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.IO;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 
 namespace myipset
@@ -24,8 +19,8 @@ namespace myipset
         private const string DefaultTcpPorts = "22,80,135,139,443,445,1433,1521,3306,3389,5432,6379,8080";
         private const string DefaultUdpPorts = "53,69,111,123,137,161,500,520,623,1434,1900,3478,5060,5353,5683,11211";
 
-        private static readonly Brush BrushOpen = CreateFrozenBrush(Color.FromRgb(0, 140, 0));
-        private static readonly Brush BrushFiltered = CreateFrozenBrush(Color.FromRgb(180, 110, 30));
+        private static readonly Brush BrushOpen = UiHelper.CreateFrozenBrush(Color.FromRgb(0, 140, 0));
+        private static readonly Brush BrushFiltered = UiHelper.CreateFrozenBrush(Color.FromRgb(180, 110, 30));
         private static readonly byte[] UnknownUdpPayload = { 0x00 };
 
         private static readonly Dictionary<int, string> CommonServices = new Dictionary<int, string>
@@ -131,55 +126,19 @@ namespace myipset
         private bool _isScanning;
         private readonly ObservableCollection<PortScanResult> _openResults = new ObservableCollection<PortScanResult>();
 
-        private static Brush CreateFrozenBrush(Color color)
-        {
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
-            return brush;
-        }
-
-        [DllImport("winmm.dll", ExactSpelling = true)]
-        private static extern uint timeBeginPeriod(uint uPeriod);
-
-        [DllImport("winmm.dll", ExactSpelling = true)]
-        private static extern uint timeEndPeriod(uint uPeriod);
-
         public PortScan()
         {
             InitializeComponent();
             DataGridResults.ItemsSource = _openResults;
-            LocationChanged += (s, e) => CloseInputTooltips();
+            UiHelper.BindFocusToolTips(this, TextBoxTargetIp, TextBoxTargetPorts);
         }
 
         protected override void OnClosed(EventArgs e)
         {
-            CloseInputTooltips();
             _cts?.Cancel();
             _cts?.Dispose();
             _cts = null;
             base.OnClosed(e);
-        }
-
-        private void InputBox_GotFocus(object sender, RoutedEventArgs e)
-        {
-            if (sender is TextBox tb && tb.ToolTip is ToolTip tip)
-            {
-                tip.PlacementTarget = tb;
-                tip.Placement = PlacementMode.Bottom;
-                tip.IsOpen = true;
-            }
-        }
-
-        private void InputBox_LostFocus(object sender, RoutedEventArgs e)
-        {
-            if (sender is TextBox tb && tb.ToolTip is ToolTip tip)
-                tip.IsOpen = false;
-        }
-
-        private void CloseInputTooltips()
-        {
-            if (TextBoxTargetIp.ToolTip is ToolTip ipTip) ipTip.IsOpen = false;
-            if (TextBoxTargetPorts.ToolTip is ToolTip portTip) portTip.IsOpen = false;
         }
 
         private void CheckBoxUdp_Changed(object sender, RoutedEventArgs e)
@@ -196,12 +155,6 @@ namespace myipset
                 TextBoxTargetPorts.Text = DefaultUdpPorts;
             else if (!isUdp && (string.IsNullOrEmpty(cur) || cur == DefaultUdpPorts))
                 TextBoxTargetPorts.Text = DefaultTcpPorts;
-        }
-
-        private static uint IpToUInt32(IPAddress addr)
-        {
-            byte[] b = addr.GetAddressBytes();
-            return ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
         }
 
         private static IPAddress UInt32ToIp(uint val)
@@ -240,9 +193,9 @@ namespace myipset
                         error = $"无效的网段格式: {token}（掩码长度支持 16~32）";
                         return false;
                     }
-                    uint mask = prefix == 0 ? 0u : 0xFFFFFFFFu << (32 - prefix);
+                    uint mask = 0xFFFFFFFFu << (32 - prefix);
                     uint hostMask = ~mask;
-                    uint start = IpToUInt32(IPAddress.Parse(ipPart)) & mask;
+                    uint start = NetValidation.IpToUInt32(IPAddress.Parse(ipPart)) & mask;
                     uint end = start | hostMask;
                     if (hostMask > 1) { start++; end--; }
                     if (!AddIpRange(start, end, seen, ips, ref error))
@@ -257,7 +210,7 @@ namespace myipset
                         error = $"无效的起始 IP: {left}";
                         return false;
                     }
-                    uint start = IpToUInt32(IPAddress.Parse(left));
+                    uint start = NetValidation.IpToUInt32(IPAddress.Parse(left));
                     uint end;
                     if (byte.TryParse(right, out byte endOctet))
                     {
@@ -265,7 +218,7 @@ namespace myipset
                     }
                     else if (NetValidation.IsValidIPv4(right))
                     {
-                        end = IpToUInt32(IPAddress.Parse(right));
+                        end = NetValidation.IpToUInt32(IPAddress.Parse(right));
                     }
                     else
                     {
@@ -288,7 +241,7 @@ namespace myipset
                         error = $"无效的 IPv4 地址: {token}";
                         return false;
                     }
-                    uint val = IpToUInt32(IPAddress.Parse(token));
+                    uint val = NetValidation.IpToUInt32(IPAddress.Parse(token));
                     if (ips.Count >= MaxIpCount && !seen.Contains(val))
                     {
                         error = $"目标 IP 数量超过上限 {MaxIpCount}";
@@ -377,14 +330,9 @@ namespace myipset
             return true;
         }
 
-        private void LogToMain(string msg)
-        {
-            (this.Owner as ipset.MainWindow ?? Application.Current?.MainWindow as ipset.MainWindow)?.AddMessage(msg);
-        }
-
         private async void ButtonStartScan_Click(object sender, RoutedEventArgs e)
         {
-            CloseInputTooltips();
+            UiHelper.CloseToolTips(TextBoxTargetIp, TextBoxTargetPorts);
             if (_isScanning)
             {
                 _cts?.Cancel();
@@ -429,29 +377,17 @@ namespace myipset
 
             var probes = new List<Tuple<int, IPAddress, int>>(total);
             int seq = 0;
-            for (int i = 0; i < ips.Count; i++)
-            {
-                IPAddress ip = ips[i];
-                for (int j = 0; j < ports.Count; j++)
-                    probes.Add(Tuple.Create(seq++, ip, ports[j]));
-            }
+            foreach (IPAddress ip in ips)
+                foreach (int port in ports)
+                    probes.Add(Tuple.Create(seq++, ip, port));
 
             if (shuffle)
-            {
-                var rng = new Random();
-                for (int i = probes.Count - 1; i > 0; i--)
-                {
-                    int j = rng.Next(i + 1);
-                    var tmp = probes[i];
-                    probes[i] = probes[j];
-                    probes[j] = tmp;
-                }
-            }
+                UiHelper.Shuffle(probes);
 
             int maxConcurrency = Math.Max(32, Math.Min(256, (timeoutMs + 200) / Math.Max(1, interDelay)));
             var semaphore = new SemaphoreSlim(maxConcurrency);
             var tasks = new List<Task>(probes.Count);
-            bool timerBoosted = interDelay > 0 && timeBeginPeriod(1) == 0;
+            bool timerBoosted = interDelay > 0 && UiHelper.TimeBeginPeriod(1) == 0;
             int doneCount = 0;
             int openCount = 0;
             string scanErrorName = null;
@@ -459,7 +395,6 @@ namespace myipset
             try
             {
                 var jitterRng = new Random();
-                int jitterSpan = Math.Max(0, interDelay / 5);
                 var uiWatch = Stopwatch.StartNew();
                 TextBlockStatus.Text = $"扫描中: 0/{total} | 开放: 0";
 
@@ -488,10 +423,7 @@ namespace myipset
 
                     if (interDelay > 0 && k < probes.Count - 1)
                     {
-                        int delay = jitterSpan > 0
-                            ? Math.Max(1, interDelay + jitterRng.Next(-jitterSpan, jitterSpan + 1))
-                            : interDelay;
-                        try { await Task.Delay(delay, token); }
+                        try { await Task.Delay(UiHelper.NextJitterDelay(interDelay, jitterRng), token); }
                         catch (TaskCanceledException) { break; }
                     }
                 }
@@ -501,16 +433,13 @@ namespace myipset
             catch (Exception ex)
             {
                 scanErrorName = ex.GetType().Name;
-                string detail = ex.InnerException != null
-                    ? $"{ex.GetType().Name}: {ex.Message} ({ex.InnerException.GetType().Name}: {ex.InnerException.Message})"
-                    : $"{ex.GetType().Name}: {ex.Message}";
-                LogToMain($"[{(isUdp ? "UDP" : "TCP")}端口扫描异常] 目标={TextBoxTargetIp.Text.Trim()} 端口={TextBoxTargetPorts.Text.Trim()} -> {detail}");
+                UiHelper.LogToMain(this, $"[{(isUdp ? "UDP" : "TCP")}端口扫描异常] 目标={TextBoxTargetIp.Text.Trim()} 端口={TextBoxTargetPorts.Text.Trim()} -> {UiHelper.FormatException(ex)}");
             }
             finally
             {
                 try { await Task.WhenAll(tasks); } catch { }
                 if (timerBoosted)
-                    timeEndPeriod(1);
+                    UiHelper.TimeEndPeriod(1);
                 semaphore.Dispose();
                 _isScanning = false;
                 SetInputsEnabled(true);
@@ -575,24 +504,13 @@ namespace myipset
                     }
                 }
 
-                if (openItem != null && !token.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await Dispatcher.InvokeAsync(() =>
-                        {
-                            if (!token.IsCancellationRequested)
-                                InsertSorted(_openResults, openItem);
-                        });
-                    }
-                    catch (OperationCanceledException) { }
-                }
+                await ReportResultAsync(openItem, token);
                 onDone(openItem != null);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                LogToMain($"[TCP探测异常] {ip}:{port} -> {ex.GetType().Name}: {ex.Message}");
+                UiHelper.LogToMain(this, $"[TCP探测异常] {ip}:{port} -> {ex.GetType().Name}: {ex.Message}");
                 onDone(false);
             }
             finally
@@ -693,30 +611,34 @@ namespace myipset
                     }
                 }
 
-                if (foundItem != null && !token.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await Dispatcher.InvokeAsync(() =>
-                        {
-                            if (!token.IsCancellationRequested)
-                                InsertSorted(_openResults, foundItem);
-                        });
-                    }
-                    catch (OperationCanceledException) { }
-                }
+                await ReportResultAsync(foundItem, token);
                 onDone(isConfirmedOpen);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                LogToMain($"[UDP探测异常] {ip}:{port} -> {ex.GetType().Name}: {ex.Message}");
+                UiHelper.LogToMain(this, $"[UDP探测异常] {ip}:{port} -> {ex.GetType().Name}: {ex.Message}");
                 onDone(false);
             }
             finally
             {
                 semaphore.Release();
             }
+        }
+
+        private async Task ReportResultAsync(PortScanResult item, CancellationToken token)
+        {
+            if (item == null || token.IsCancellationRequested)
+                return;
+            try
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!token.IsCancellationRequested)
+                        InsertSorted(_openResults, item);
+                });
+            }
+            catch (OperationCanceledException) { }
         }
 
         private static string FormatUdpReplyDetail(int port, byte[] buf, int len)
@@ -793,35 +715,16 @@ namespace myipset
                 return;
             }
 
-            var sfd = new SaveFileDialog
-            {
-                Filter = "CSV文件 (*.csv)|*.csv|所有文件 (*.*)|*.*",
-                Title = "导出端口扫描结果",
-                RestoreDirectory = true
-            };
-            if (sfd.ShowDialog() == true)
-            {
-                try
-                {
-                    var sb = new StringBuilder();
-                    sb.AppendLine("IP,端口,状态,耗时,服务");
-                    foreach (var r in _openResults)
-                        sb.AppendLine($"{r.IP},{r.Port},{r.StatusText},{r.ElapsedText},{r.ServiceName}");
-                    File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
-                    MessageBox.Show("导出成功！", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"导出失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
-            }
+            var sb = new StringBuilder();
+            sb.AppendLine("IP,端口,状态,耗时,服务");
+            foreach (var r in _openResults)
+                sb.AppendLine($"{r.IP},{r.Port},{r.StatusText},{r.ElapsedText},{r.ServiceName}");
+            UiHelper.ExportCsv("导出端口扫描结果", sb.ToString(), "导出");
         }
 
         private void Window_SizeChanged(object sender, SizeChangedEventArgs e)
         {
-            double newHeight = e.NewSize.Width / AspectRatio;
-            if (Math.Abs(this.Height - newHeight) > 0.5)
-                this.Height = newHeight;
+            UiHelper.KeepAspectRatio(this, e, AspectRatio);
         }
     }
 
