@@ -131,16 +131,8 @@ namespace myipset
                     return "第一IP与第二IP地址不能相同！";
             }
 
-            if (!string.IsNullOrWhiteSpace(gateway))
-            {
-                bool sameSubnet = GetNetSegment(ip1, mask1) == GetNetSegment(gateway, mask1);
-                if (!sameSubnet && enable2Ip && !string.IsNullOrWhiteSpace(ip2) && !string.IsNullOrWhiteSpace(mask2))
-                {
-                    sameSubnet = GetNetSegment(ip2, mask2) == GetNetSegment(gateway, mask2);
-                }
-                if (!sameSubnet)
-                    return "无效的网关地址：网关与IP地址不在同一网段！";
-            }
+            if (!string.IsNullOrWhiteSpace(gateway) && GetNetSegment(ip1, mask1) != GetNetSegment(gateway, mask1))
+                return "无效的网关地址：网关必须与第一IP地址在同一网段！";
 
             return null;
         }

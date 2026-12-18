@@ -56,6 +56,8 @@ namespace ipset
             public string NicName;
             public string AdapterId;
             public int InterfaceIndex;
+            public bool IsEnabled = true;
+            public bool IsConnected = true;
             public bool UseDhcp;
             public bool Use2Ip;
             public string IP1 = "";
@@ -69,6 +71,8 @@ namespace ipset
             public bool LastUse2Ip;
             public string[] LastArray;
         }
+
+        private readonly Dictionary<string, ApplyContext> _pendingDisabledConfigs = new Dictionary<string, ApplyContext>(StringComparer.OrdinalIgnoreCase);
 
         [DllImport("iphlpapi.dll", ExactSpelling = true)]
         private static extern int GetUnicastIpAddressTable(ushort family, out IntPtr table);
@@ -313,13 +317,16 @@ namespace ipset
             return NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(a => a.Name == name);
         }
 
-        private static string GetWmiAdapterDescription(string netConnectionId)
+        private static bool TryGetWmiAdapterInfo(string netConnectionId, out string description, out string guid, out string mac)
         {
+            description = null;
+            guid = "";
+            mac = "";
             if (string.IsNullOrEmpty(netConnectionId))
-                return null;
+                return false;
             try
             {
-                using (var searcher = new ManagementObjectSearcher("SELECT NetConnectionID, Description FROM Win32_NetworkAdapter"))
+                using (var searcher = new ManagementObjectSearcher("SELECT NetConnectionID, Description, GUID, MACAddress FROM Win32_NetworkAdapter"))
                 using (var collection = searcher.Get())
                 {
                     foreach (ManagementObject mo in collection.Cast<ManagementObject>())
@@ -327,13 +334,18 @@ namespace ipset
                         using (mo)
                         {
                             if (mo["NetConnectionID"]?.ToString() == netConnectionId)
-                                return mo["Description"]?.ToString() ?? "";
+                            {
+                                description = mo["Description"]?.ToString() ?? "";
+                                guid = mo["GUID"]?.ToString() ?? "";
+                                mac = (mo["MACAddress"]?.ToString() ?? "").Replace(":", "");
+                                return true;
+                            }
                         }
                     }
                 }
             }
             catch { }
-            return null;
+            return false;
         }
 
         // 选择网卡下拉列表时刷新界面显示（需在 UI 线程调用）
@@ -350,8 +362,7 @@ namespace ipset
             if (adapter == null)
             {
                 // 已停用的网卡不会出现在 NetworkInterface 列表中，需查 WMI 区分“停用”与“已移除/名字错误”
-                string wmiDesc = GetWmiAdapterDescription(selectedName);
-                if (wmiDesc == null)
+                if (!TryGetWmiAdapterInfo(selectedName, out string wmiDesc, out string wmiGuid, out string wmiMac))
                 {
                     _ = RefreshNetworkListAsync();
                     MessageBox.Show("网卡名字不正确，已重新刷新网卡信息，选择的网卡可能变了，请重新选择...");
@@ -360,7 +371,11 @@ namespace ipset
 
                 _nicName = selectedName;
                 this.Title = "修改器  " + wmiDesc + (IpClass.IsElevated ? "" : " （已禁用部分按钮，完整功能请用管理员身份运行）");
-                ClearIpInputs();
+                TextBox_MAC.Text = wmiMac;
+                TextBox_MTU.Text = "";
+                ApplyConfigToInputs(!string.IsNullOrEmpty(wmiGuid)
+                    ? ReadRegistryIpv4Config(wmiGuid, out _useDhcp, out _use2Ip)
+                    : CreateEmptyConfigArray());
                 return;
             }
 
@@ -374,6 +389,16 @@ namespace ipset
 
             string[] cfg = ReadAdapterIpv4Config(adapter, out _useDhcp, out _use2Ip, out int mtu);
             TextBox_MTU.Text = mtu > 0 ? mtu.ToString() : "";
+            ApplyConfigToInputs(cfg);
+        }
+
+        private static string[] CreateEmptyConfigArray()
+        {
+            return new[] { "false", "", "", "", "", "", "", "", "false" };
+        }
+
+        private void ApplyConfigToInputs(string[] cfg)
+        {
             TextBox_IP1.Text = cfg[1];
             TextBox_Mask1.Text = cfg[2];
             TextBox_GateWay.Text = cfg[3];
@@ -383,13 +408,159 @@ namespace ipset
             TextBox_Mask2.Text = cfg[7];
         }
 
+        private static int GetIpv4InterfaceIndex(NetworkInterface adapter)
+        {
+            try { return adapter.GetIPProperties().GetIPv4Properties().Index; }
+            catch { return -1; }
+        }
+
+        private static string[] ReadNonEmptyMultiString(RegistryKey key, string valueName)
+        {
+            return (key.GetValue(valueName) as string[] ?? new string[0])
+                .Select(s => s?.Trim() ?? "")
+                .Where(s => !string.IsNullOrEmpty(s) && s != "0.0.0.0")
+                .ToArray();
+        }
+
+        private static void FillDnsFromString(string[] cfg, string raw)
+        {
+            string[] dns = (raw ?? "").Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (dns.Length >= 1) cfg[4] = dns[0].Trim();
+            if (dns.Length >= 2) cfg[5] = dns[1].Trim();
+        }
+
+        private static void DeleteRegistryValues(RegistryKey key, params string[] names)
+        {
+            foreach (string name in names)
+            {
+                try { key.DeleteValue(name, false); } catch { }
+            }
+        }
+
+        private static RegistryKey OpenInterfaceRegistryKey(string adapterId, bool writable)
+        {
+            if (string.IsNullOrEmpty(adapterId))
+                return null;
+            return Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{adapterId}", writable);
+        }
+
+        private static bool IsUsableIpv4(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip))
+                return false;
+            string s = ip.Trim();
+            return s != "0.0.0.0" && !s.StartsWith("169.254.")
+                && IPAddress.TryParse(s, out IPAddress parsed)
+                && parsed.AddressFamily == AddressFamily.InterNetwork;
+        }
+
+        private static string ReadFirstStaticRegistryIp(string adapterId)
+        {
+            try
+            {
+                using (RegistryKey key = OpenInterfaceRegistryKey(adapterId, false))
+                {
+                    if (key?.GetValue("IPAddress") is string[] ips && ips.Length > 0 && ips[0] != "0.0.0.0")
+                        return ips[0];
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string[] ReadRegistryIpv4Config(string adapterId, out bool useDhcp, out bool use2Ip)
+        {
+            string[] cfg = CreateEmptyConfigArray();
+            useDhcp = false;
+            use2Ip = false;
+
+            try
+            {
+                using (RegistryKey key = OpenInterfaceRegistryKey(adapterId, false))
+                {
+                    if (key == null)
+                        return cfg;
+
+                    if (key.GetValue("EnableDHCP") is int dhcpVal)
+                        useDhcp = dhcpVal != 0;
+                    cfg[0] = useDhcp ? "true" : "false";
+
+                    string[] staticIps = ReadNonEmptyMultiString(key, "IPAddress");
+                    string[] staticMasks = ReadNonEmptyMultiString(key, "SubnetMask");
+
+                    if (!useDhcp)
+                    {
+                        string[] gws = ReadNonEmptyMultiString(key, "DefaultGateway");
+                        if (gws.Length > 0)
+                            cfg[3] = gws[0];
+
+                        // 与在线读取保持一致：双静态 IP 时优先把与网关同网段的 IP 放在 IP1
+                        int primaryIdx = 0;
+                        if (staticIps.Length >= 2 && !string.IsNullOrEmpty(cfg[3]) && IPAddress.TryParse(cfg[3], out IPAddress gwAddr))
+                        {
+                            for (int i = 0; i < staticIps.Length; i++)
+                            {
+                                string m = i < staticMasks.Length ? staticMasks[i] : "";
+                                if (IPAddress.TryParse(staticIps[i], out IPAddress ipAddr)
+                                    && IPAddress.TryParse(m, out IPAddress maskAddr)
+                                    && NetValidation.IsInSameSubnet(ipAddr, gwAddr, maskAddr))
+                                {
+                                    primaryIdx = i;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (staticIps.Length >= 1)
+                        {
+                            cfg[1] = staticIps[primaryIdx];
+                            cfg[2] = primaryIdx < staticMasks.Length ? staticMasks[primaryIdx] : "";
+                        }
+                        if (staticIps.Length >= 2)
+                        {
+                            int secondaryIdx = primaryIdx == 0 ? 1 : 0;
+                            use2Ip = true;
+                            cfg[6] = staticIps[secondaryIdx];
+                            cfg[7] = secondaryIdx < staticMasks.Length ? staticMasks[secondaryIdx] : "";
+                            cfg[8] = "true";
+                        }
+
+                        FillDnsFromString(cfg, key.GetValue("NameServer")?.ToString());
+                    }
+                    else
+                    {
+                        string dhcpIp = key.GetValue("DhcpIPAddress")?.ToString()?.Trim() ?? "";
+                        if (IsUsableIpv4(dhcpIp))
+                        {
+                            cfg[1] = dhcpIp;
+                            string dhcpMask = key.GetValue("DhcpSubnetMask")?.ToString()?.Trim() ?? "";
+                            if (!string.IsNullOrEmpty(dhcpMask) && dhcpMask != "0.0.0.0")
+                                cfg[2] = dhcpMask;
+
+                            string[] dhcpGws = ReadNonEmptyMultiString(key, "DhcpDefaultGateway");
+                            if (dhcpGws.Length > 0)
+                                cfg[3] = dhcpGws[0];
+
+                            FillDnsFromString(cfg, key.GetValue("DhcpNameServer")?.ToString());
+                        }
+
+                        if (staticIps.Length >= 1)
+                        {
+                            use2Ip = true;
+                            cfg[6] = staticIps[0];
+                            cfg[7] = staticMasks.Length >= 1 ? staticMasks[0] : "";
+                            cfg[8] = "true";
+                        }
+                    }
+                }
+            }
+            catch { }
+            return cfg;
+        }
+
         private static string[] ReadAdapterIpv4Config(NetworkInterface adapter, out bool useDhcp, out bool use2Ip, out int mtu)
         {
-            var cfg = new string[9];
-            for (int i = 0; i < cfg.Length; i++) cfg[i] = "";
-            cfg[0] = "false";
-            cfg[8] = "false";
-
+            string[] cfg = CreateEmptyConfigArray();
             useDhcp = false;
             use2Ip = false;
             mtu = 0;
@@ -404,50 +575,6 @@ namespace ipset
             catch { }
             cfg[0] = useDhcp ? "true" : "false";
 
-            var ipv4List = new List<UnicastIPAddressInformation>();
-            foreach (UnicastIPAddressInformation ipadd in ip.UnicastAddresses)
-            {
-                if (ipadd.Address != null && ipadd.Address.AddressFamily == AddressFamily.InterNetwork)
-                    ipv4List.Add(ipadd);
-            }
-
-            if (useDhcp)
-            {
-                // DHCP 与静态第二 IP 共存时，优先把 DHCP 租约地址识别为 IP1，Manual 地址识别为 IP2
-                UnicastIPAddressInformation primary = ipv4List.FirstOrDefault(u => u.PrefixOrigin == PrefixOrigin.Dhcp)
-                    ?? ipv4List.FirstOrDefault(u => u.PrefixOrigin != PrefixOrigin.Manual);
-                UnicastIPAddressInformation secondary = ipv4List.FirstOrDefault(u => u != primary && u.PrefixOrigin == PrefixOrigin.Manual)
-                    ?? ipv4List.FirstOrDefault(u => u != primary);
-
-                if (primary != null)
-                {
-                    cfg[1] = primary.Address.ToString();
-                    cfg[2] = primary.IPv4Mask?.ToString() ?? "";
-                }
-                if (secondary != null)
-                {
-                    use2Ip = true;
-                    cfg[6] = secondary.Address.ToString();
-                    cfg[7] = secondary.IPv4Mask?.ToString() ?? "";
-                    cfg[8] = "true";
-                }
-            }
-            else
-            {
-                if (ipv4List.Count >= 1)
-                {
-                    cfg[1] = ipv4List[0].Address.ToString();
-                    cfg[2] = ipv4List[0].IPv4Mask?.ToString() ?? "";
-                }
-                if (ipv4List.Count >= 2)
-                {
-                    use2Ip = true;
-                    cfg[6] = ipv4List[1].Address.ToString();
-                    cfg[7] = ipv4List[1].IPv4Mask?.ToString() ?? "";
-                    cfg[8] = "true";
-                }
-            }
-
             foreach (GatewayIPAddressInformation gateway in ip.GatewayAddresses)
             {
                 if (gateway.Address != null && gateway.Address.AddressFamily == AddressFamily.InterNetwork)
@@ -455,6 +582,59 @@ namespace ipset
                     cfg[3] = gateway.Address.ToString();
                     break;
                 }
+            }
+
+            var ipv4List = new List<UnicastIPAddressInformation>();
+            foreach (UnicastIPAddressInformation ipadd in ip.UnicastAddresses)
+            {
+                if (ipadd.Address != null && ipadd.Address.AddressFamily == AddressFamily.InterNetwork)
+                    ipv4List.Add(ipadd);
+            }
+
+            UnicastIPAddressInformation primary = null;
+            UnicastIPAddressInformation secondary = null;
+            if (useDhcp)
+            {
+                // DHCP 与静态第二 IP 共存时，优先把 DHCP 租约地址识别为 IP1，Manual 地址识别为 IP2
+                primary = ipv4List.FirstOrDefault(u => u.PrefixOrigin == PrefixOrigin.Dhcp)
+                    ?? ipv4List.FirstOrDefault(u => u.PrefixOrigin != PrefixOrigin.Manual);
+                secondary = ipv4List.FirstOrDefault(u => u != primary && u.PrefixOrigin == PrefixOrigin.Manual)
+                    ?? ipv4List.FirstOrDefault(u => u != primary);
+            }
+            else if (ipv4List.Count > 0)
+            {
+                // 静态双 IP：优先将与网关同网段的 IP 作为 IP1（系统列表顺序不固定）；同网段多个或无网关时再按注册表首项兜底
+                List<UnicastIPAddressInformation> candidates = null;
+                if (!string.IsNullOrEmpty(cfg[3]) && IPAddress.TryParse(cfg[3], out IPAddress gwAddr))
+                {
+                    candidates = ipv4List
+                        .Where(u => u.IPv4Mask != null && NetValidation.IsInSameSubnet(u.Address, gwAddr, u.IPv4Mask))
+                        .ToList();
+                }
+                if (candidates == null || candidates.Count == 0)
+                    candidates = ipv4List;
+
+                if (candidates.Count > 1)
+                {
+                    string regFirstIp = ReadFirstStaticRegistryIp(adapter.Id);
+                    if (!string.IsNullOrEmpty(regFirstIp))
+                        primary = candidates.FirstOrDefault(u => string.Equals(u.Address.ToString(), regFirstIp, StringComparison.Ordinal));
+                }
+                primary = primary ?? candidates[0];
+                secondary = ipv4List.FirstOrDefault(u => u != primary);
+            }
+
+            if (primary != null)
+            {
+                cfg[1] = primary.Address.ToString();
+                cfg[2] = primary.IPv4Mask?.ToString() ?? "";
+            }
+            if (secondary != null)
+            {
+                use2Ip = true;
+                cfg[6] = secondary.Address.ToString();
+                cfg[7] = secondary.IPv4Mask?.ToString() ?? "";
+                cfg[8] = "true";
             }
 
             int dnsIdx = 0;
@@ -467,18 +647,51 @@ namespace ipset
                 else if (dnsIdx == 2) { cfg[5] = dns.ToString(); break; }
             }
 
-            return cfg;
-        }
+            // 未点亮（媒体断开）时，ActiveStore 可能仍残留旧 DHCP/169.254.x.x 且无网关/DNS，优先读取持久注册表配置
+            if (adapter.OperationalStatus != OperationalStatus.Up)
+            {
+                string[] regCfg = ReadRegistryIpv4Config(adapter.Id, out bool regDhcp, out bool reg2Ip);
+                useDhcp = regDhcp;
+                cfg[0] = useDhcp ? "true" : "false";
 
-        private void ClearIpInputs()
-        {
-            TextBox_IP1.Text = "";
-            TextBox_Mask1.Text = "";
-            TextBox_IP2.Text = "";
-            TextBox_Mask2.Text = "";
-            TextBox_GateWay.Text = "";
-            TextBox_DNS1.Text = "";
-            TextBox_DNS2.Text = "";
+                if (!useDhcp && !string.IsNullOrEmpty(regCfg[1]))
+                {
+                    cfg[1] = regCfg[1];
+                    cfg[2] = regCfg[2];
+                    cfg[3] = regCfg[3];
+                    cfg[4] = regCfg[4];
+                    cfg[5] = regCfg[5];
+                    use2Ip = reg2Ip;
+                    cfg[6] = regCfg[6];
+                    cfg[7] = regCfg[7];
+                    cfg[8] = reg2Ip ? "true" : "false";
+                }
+                else if (useDhcp)
+                {
+                    if (!IsUsableIpv4(cfg[1]) && !string.IsNullOrEmpty(regCfg[1]))
+                    {
+                        cfg[1] = regCfg[1];
+                        cfg[2] = regCfg[2];
+                    }
+                    // 媒体断开后 ActiveStore 会摘除网关与 DNS，用注册表缓存补齐以保持离线/在线显示一致
+                    if (string.IsNullOrEmpty(cfg[3]) && !string.IsNullOrEmpty(regCfg[3]))
+                        cfg[3] = regCfg[3];
+                    if (string.IsNullOrEmpty(cfg[4]) && !string.IsNullOrEmpty(regCfg[4]))
+                    {
+                        cfg[4] = regCfg[4];
+                        if (string.IsNullOrEmpty(cfg[5])) cfg[5] = regCfg[5];
+                    }
+                    if (!use2Ip && reg2Ip)
+                    {
+                        use2Ip = true;
+                        cfg[6] = regCfg[6];
+                        cfg[7] = regCfg[7];
+                        cfg[8] = "true";
+                    }
+                }
+            }
+
+            return cfg;
         }
 
         // 在 UI 线程采集当前网卡历史状态及待应用配置，随后后台执行互不阻塞
@@ -487,21 +700,33 @@ namespace ipset
             ctx = null;
             string selectedName = ComboBox_NetCard.SelectedValue as string;
             NetworkInterface adapter = FindNetworkInterfaceByName(selectedName);
-            if (adapter == null)
-            {
-                MessageBox.Show("保存历史IP信息不成功，请刷新网卡信息后再尝试（或确认网卡已启用）");
-                return false;
-            }
 
-            string[] lastArray = ReadAdapterIpv4Config(adapter, out bool lastUseDhcp, out bool lastUse2Ip, out _);
-            int ifIndex = -1;
-            try { ifIndex = adapter.GetIPProperties().GetIPv4Properties().Index; } catch { }
+            string adapterId;
+            string[] lastArray;
+            bool lastUseDhcp;
+            bool lastUse2Ip;
+            if (adapter != null)
+            {
+                adapterId = adapter.Id;
+                lastArray = ReadAdapterIpv4Config(adapter, out lastUseDhcp, out lastUse2Ip, out _);
+            }
+            else
+            {
+                if (!TryGetWmiAdapterInfo(selectedName, out _, out adapterId, out _) || string.IsNullOrEmpty(adapterId))
+                {
+                    MessageBox.Show("保存历史IP信息不成功，请刷新网卡信息后再尝试（或确认网卡有效）");
+                    return false;
+                }
+                lastArray = ReadRegistryIpv4Config(adapterId, out lastUseDhcp, out lastUse2Ip);
+            }
 
             ctx = new ApplyContext
             {
-                NicName = adapter.Name,
-                AdapterId = adapter.Id,
-                InterfaceIndex = ifIndex,
+                NicName = adapter != null ? adapter.Name : selectedName,
+                AdapterId = adapterId,
+                InterfaceIndex = adapter != null ? GetIpv4InterfaceIndex(adapter) : -1,
+                IsEnabled = adapter != null,
+                IsConnected = adapter != null && adapter.OperationalStatus == OperationalStatus.Up,
                 UseDhcp = _useDhcp,
                 Use2Ip = _use2Ip,
                 LastUseDhcp = lastUseDhcp,
@@ -509,6 +734,7 @@ namespace ipset
                 LastArray = lastArray
             };
 
+            string err = null;
             if (!_useDhcp)
             {
                 ctx.IP1 = TextBox_IP1.Text.Trim();
@@ -519,37 +745,29 @@ namespace ipset
                 ctx.IP2 = _use2Ip ? TextBox_IP2.Text.Trim() : "";
                 ctx.Mask2 = _use2Ip ? TextBox_Mask2.Text.Trim() : "";
 
-                string err = NetValidation.ValidateSchemeInputs(
+                err = NetValidation.ValidateSchemeInputs(
                     ctx.IP1, ctx.Mask1, ctx.Gateway, ctx.DNS1, ctx.DNS2,
                     ctx.Use2Ip, ctx.IP2, ctx.Mask2, checkFirstOctet: true);
-                if (err != null)
-                {
-                    MessageBox.Show(err);
-                    AddMessage("配置校验失败: " + err);
-                    AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
-                    return false;
-                }
             }
             else if (_use2Ip)
             {
                 ctx.IP2 = TextBox_IP2.Text.Trim();
                 ctx.Mask2 = TextBox_Mask2.Text.Trim();
 
-                string err = null;
                 if (!NetValidation.IsValidIPv4(ctx.IP2, checkFirstOctet: true))
                     err = "无效的第二IP地址: " + ctx.IP2;
                 else if (!NetValidation.IsValidMask(ctx.Mask2))
                     err = "无效的第二网络掩码: " + ctx.Mask2;
                 else if (!string.IsNullOrEmpty(lastArray[1]) && string.Equals(ctx.IP2, lastArray[1], StringComparison.Ordinal))
                     err = "第二IP与当前DHCP主IP地址不能相同！";
+            }
 
-                if (err != null)
-                {
-                    MessageBox.Show(err);
-                    AddMessage("配置校验失败: " + err);
-                    AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
-                    return false;
-                }
+            if (err != null)
+            {
+                MessageBox.Show(err);
+                AddMessage("配置校验失败: " + err);
+                AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
+                return false;
             }
 
             // 校验通过后再记录历史，避免无效输入污染历史列表；当前索引指向末尾的“当前实际状态”位
@@ -633,6 +851,54 @@ namespace ipset
             return false;
         }
 
+        private bool RunNetshLogged(string args, bool logFailure = true)
+        {
+            AddMessage("netsh " + args);
+            return RunNetshCommand(args, logFailure);
+        }
+
+        private bool SetStaticPrimaryAddress(string nicName, string ip, string mask, string gateway, bool logFailure = true)
+        {
+            string cmd = string.IsNullOrEmpty(gateway)
+                ? $"interface ipv4 set address \"{nicName}\" static {ip} {mask}"
+                : $"interface ipv4 set address \"{nicName}\" static {ip} {mask} {gateway}";
+            return RunNetshLogged(cmd, logFailure);
+        }
+
+        private bool SetDhcpAddressAndDns(string nicName)
+        {
+            bool ok = RunNetshLogged($"interface ip set address name=\"{nicName}\" source=dhcp");
+            ok &= RunNetshLogged($"interface ip set dns name=\"{nicName}\" source=dhcp");
+            return ok;
+        }
+
+        private bool ApplyStaticDnsViaNetsh(string nicName, string dns1, string dns2, bool offline)
+        {
+            if (offline)
+            {
+                // 离线设置 DNS 必须带 validate=no，否则 netsh 会阻塞等待探测不可达的 DNS 服务器
+                if (!string.IsNullOrEmpty(dns1))
+                {
+                    RunNetshCommand($"interface ipv4 set dns name=\"{nicName}\" source=static address={dns1} register=none validate=no", logFailure: false);
+                    if (!string.IsNullOrEmpty(dns2))
+                        RunNetshCommand($"interface ipv4 add dns name=\"{nicName}\" address={dns2} validate=no", logFailure: false);
+                }
+                else
+                {
+                    RunNetshCommand($"interface ipv4 delete dns name=\"{nicName}\" all", logFailure: false);
+                }
+                return true;
+            }
+
+            bool ok = !string.IsNullOrEmpty(dns1)
+                ? RunNetshLogged($"interface ipv4 set dns \"{nicName}\" static {dns1} register=primary")
+                : RunNetshLogged($"interface ipv4 delete dns \"{nicName}\" all");
+
+            if (!string.IsNullOrEmpty(dns2))
+                ok &= RunNetshLogged($"interface ipv4 add dns \"{nicName}\" {dns2}");
+            return ok;
+        }
+
         private bool ApplySecondaryIp(ApplyContext ctx, bool primaryReset)
         {
             bool allOk = true;
@@ -644,96 +910,254 @@ namespace ipset
                 if (!ctx.Use2Ip || ip2Changed)
                 {
                     if (!string.IsNullOrEmpty(ctx.LastArray[6]))
-                    {
-                        string cmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
-                    }
+                        allOk &= RunNetshLogged($"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}");
                 }
                 else if (mask2Changed && !TryUpdateMaskInPlace(ctx.InterfaceIndex, ctx.IP2, ctx.Mask2))
                 {
-                    string delCmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
-                    AddMessage("netsh " + delCmd);
-                    allOk &= RunNetshCommand(delCmd);
-                    ip2Changed = true; // 触发下方重新添加
+                    allOk &= RunNetshLogged($"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}");
+                    ip2Changed = true; // 原地改掩码失败，触发下方重新添加
                 }
             }
 
             if (ctx.Use2Ip && (primaryReset || !ctx.LastUse2Ip || ip2Changed) && !string.IsNullOrEmpty(ctx.IP2) && !string.IsNullOrEmpty(ctx.Mask2))
             {
                 if (ctx.UseDhcp)
-                {
                     // 允许 DHCP 与静态辅助 IP 共存（Win10 1703+ / Win11），避免改动主 DHCP 连接
-                    string coexCmd = $"interface ipv4 set interface interface=\"{ctx.NicName}\" dhcpstaticipcoexistence=enabled";
-                    AddMessage("netsh " + coexCmd);
-                    allOk &= RunNetshCommand(coexCmd);
-                }
+                    allOk &= RunNetshLogged($"interface ipv4 set interface interface=\"{ctx.NicName}\" dhcpstaticipcoexistence=enabled");
 
-                string cmd = $"interface ipv4 add address \"{ctx.NicName}\" {ctx.IP2} {ctx.Mask2}";
-                AddMessage("netsh " + cmd);
-                allOk &= RunNetshCommand(cmd);
+                allOk &= RunNetshLogged($"interface ipv4 add address \"{ctx.NicName}\" {ctx.IP2} {ctx.Mask2}");
             }
 
             return allOk;
         }
 
-        // 纯后台执行网卡 IP/DNS 修改（IP不变时仅局部修改掩码/网关/DNS，不断开现有TCP连接与服务）
-        private async Task<bool> ApplyNetworkConfigBackgroundAsync(ApplyContext ctx)
+        private static readonly string[] StaleDhcpRegistryValueNames =
+        {
+            "DhcpIPAddress", "DhcpSubnetMask", "DhcpDefaultGateway", "DhcpServer",
+            "DhcpNameServer", "DhcpDomain", "Lease", "LeaseObtainedTime", "T1", "T2",
+            "LeaseTerminatesTime", "DhcpInterfaceOptions", "DhcpGatewayHardware",
+            "DhcpGatewayHardwareCount"
+        };
+
+        private static bool HasIp2Changed(ApplyContext ctx)
+        {
+            return ctx.Use2Ip != ctx.LastUse2Ip || ctx.IP2 != ctx.LastArray[6] || ctx.Mask2 != ctx.LastArray[7];
+        }
+
+        private static bool IsAdapterMatched(ApplyContext target, string[] cur, bool curDhcp, bool curUse2Ip)
+        {
+            return curDhcp == target.UseDhcp
+                && curUse2Ip == target.Use2Ip
+                && (!target.Use2Ip || (cur[6] == target.IP2 && cur[7] == target.Mask2))
+                && (target.UseDhcp || (cur[1] == target.IP1 && cur[2] == target.Mask1 && cur[3] == target.Gateway && cur[4] == target.DNS1 && cur[5] == target.DNS2));
+        }
+
+        private static void ClearStaleDhcpRegistryValues(string adapterId)
+        {
+            try
+            {
+                using (RegistryKey key = OpenInterfaceRegistryKey(adapterId, true))
+                {
+                    if (key != null)
+                        DeleteRegistryValues(key, StaleDhcpRegistryValueNames);
+                }
+            }
+            catch { }
+        }
+
+        private static bool WriteRegistryIpv4Config(ApplyContext ctx)
+        {
+            try
+            {
+                using (RegistryKey key = OpenInterfaceRegistryKey(ctx.AdapterId, true))
+                {
+                    if (key == null)
+                        return false;
+
+                    if (ctx.UseDhcp)
+                    {
+                        key.SetValue("EnableDHCP", 1, RegistryValueKind.DWord);
+                        if (ctx.Use2Ip && !string.IsNullOrEmpty(ctx.IP2) && !string.IsNullOrEmpty(ctx.Mask2))
+                        {
+                            key.SetValue("IPAddress", new[] { ctx.IP2 }, RegistryValueKind.MultiString);
+                            key.SetValue("SubnetMask", new[] { ctx.Mask2 }, RegistryValueKind.MultiString);
+                        }
+                        else
+                        {
+                            DeleteRegistryValues(key, "IPAddress", "SubnetMask");
+                        }
+                        DeleteRegistryValues(key, "DefaultGateway", "DefaultGatewayMetric");
+                        key.SetValue("NameServer", "", RegistryValueKind.String);
+                    }
+                    else
+                    {
+                        key.SetValue("EnableDHCP", 0, RegistryValueKind.DWord);
+                        string[] ips = ctx.Use2Ip && !string.IsNullOrEmpty(ctx.IP2) ? new[] { ctx.IP1, ctx.IP2 } : new[] { ctx.IP1 };
+                        string[] masks = ctx.Use2Ip && !string.IsNullOrEmpty(ctx.Mask2) ? new[] { ctx.Mask1, ctx.Mask2 } : new[] { ctx.Mask1 };
+                        key.SetValue("IPAddress", ips, RegistryValueKind.MultiString);
+                        key.SetValue("SubnetMask", masks, RegistryValueKind.MultiString);
+
+                        if (!string.IsNullOrEmpty(ctx.Gateway))
+                        {
+                            key.SetValue("DefaultGateway", new[] { ctx.Gateway }, RegistryValueKind.MultiString);
+                            key.SetValue("DefaultGatewayMetric", new[] { "0" }, RegistryValueKind.MultiString);
+                        }
+                        else
+                        {
+                            DeleteRegistryValues(key, "DefaultGateway", "DefaultGatewayMetric");
+                        }
+
+                        string ns = string.IsNullOrEmpty(ctx.DNS1)
+                            ? ""
+                            : (string.IsNullOrEmpty(ctx.DNS2) ? ctx.DNS1 : $"{ctx.DNS1},{ctx.DNS2}");
+                        key.SetValue("NameServer", ns, RegistryValueKind.String);
+                        DeleteRegistryValues(key, StaleDhcpRegistryValueNames);
+                    }
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 写入原 IP/掩码/网关作为 DHCP 租约提示，让 DhcpClient 接上网线时优先走 INIT-REBOOT 快速请求原 IP
+        private static void SeedDhcpLeaseHint(string adapterId, string[] lastArray)
+        {
+            if (lastArray == null || lastArray.Length < 6 || !IsUsableIpv4(lastArray[1]))
+                return;
+
+            string ip = lastArray[1].Trim();
+            string mask = lastArray[2]?.Trim() ?? "";
+            if (!IPAddress.TryParse(mask, out _))
+                mask = "255.255.255.0";
+            string gw = lastArray[3]?.Trim() ?? "";
+            string dns1 = lastArray[4]?.Trim() ?? "";
+            string dns2 = lastArray[5]?.Trim() ?? "";
+
+            try
+            {
+                using (RegistryKey key = OpenInterfaceRegistryKey(adapterId, true))
+                {
+                    if (key == null)
+                        return;
+
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    const int leaseSec = 86400;
+                    key.SetValue("EnableDHCP", 1, RegistryValueKind.DWord);
+                    key.SetValue("DhcpIPAddress", ip, RegistryValueKind.String);
+                    key.SetValue("DhcpSubnetMask", mask, RegistryValueKind.String);
+                    key.SetValue("DhcpSubnetMaskOpt", new[] { mask }, RegistryValueKind.MultiString);
+                    key.SetValue("AddressType", 0, RegistryValueKind.DWord);
+                    key.SetValue("Lease", leaseSec, RegistryValueKind.DWord);
+                    key.SetValue("LeaseObtainedTime", unchecked((int)now), RegistryValueKind.DWord);
+                    key.SetValue("T1", unchecked((int)(now + leaseSec / 2)), RegistryValueKind.DWord);
+                    key.SetValue("T2", unchecked((int)(now + leaseSec * 7 / 8)), RegistryValueKind.DWord);
+                    key.SetValue("LeaseTerminatesTime", unchecked((int)(now + leaseSec)), RegistryValueKind.DWord);
+
+                    if (IPAddress.TryParse(gw, out _))
+                    {
+                        key.SetValue("DhcpDefaultGateway", new[] { gw }, RegistryValueKind.MultiString);
+                        key.SetValue("DhcpServer", gw, RegistryValueKind.String);
+                    }
+                    else
+                    {
+                        DeleteRegistryValues(key, "DhcpDefaultGateway", "DhcpServer");
+                    }
+
+                    string dhcpNs = string.IsNullOrEmpty(dns1)
+                        ? ""
+                        : (string.IsNullOrEmpty(dns2) ? dns1 : $"{dns1} {dns2}");
+                    if (!string.IsNullOrEmpty(dhcpNs))
+                        key.SetValue("DhcpNameServer", dhcpNs, RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
+        // 等待接口拿到有效 IP 与网关（纯局域网无网关时拿到 IP 后最多补等 2s 兜底）
+        private static async Task<bool> WaitForIpv4ReadyAsync(string nicName, int maxWaitMs, bool requireDhcp = false, int noIpCutoffMs = -1)
+        {
+            var sw = Stopwatch.StartNew();
+            long ipReadyAt = -1;
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                var adapter = FindNetworkInterfaceByName(nicName);
+                if (adapter != null)
+                {
+                    bool dhcpOk = true;
+                    if (requireDhcp)
+                    {
+                        dhcpOk = false;
+                        try { dhcpOk = adapter.GetIPProperties().GetIPv4Properties().IsDhcpEnabled; } catch { }
+                    }
+
+                    // 无线网卡启用后扫描并关联热点通常需 2~5s，避免 1.5s 提前退出
+                    int offlineCutoffMs = adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 5000 : 1500;
+                    if (adapter.OperationalStatus != OperationalStatus.Up && dhcpOk && sw.ElapsedMilliseconds >= offlineCutoffMs)
+                        return false;
+
+                    if (dhcpOk && HasValidIpv4(adapter))
+                    {
+                        if (HasIpv4Gateway(adapter))
+                            return true;
+                        if (ipReadyAt < 0)
+                            ipReadyAt = sw.ElapsedMilliseconds;
+                        else if (sw.ElapsedMilliseconds - ipReadyAt >= 2000)
+                            return true;
+                    }
+                    else if (noIpCutoffMs > 0 && adapter.OperationalStatus == OperationalStatus.Up && sw.ElapsedMilliseconds >= noIpCutoffMs)
+                    {
+                        return false;
+                    }
+                }
+                await Task.Delay(300);
+            }
+            return ipReadyAt >= 0;
+        }
+
+        // ===================== 入口：按“在线修改”与“离线/禁用修改”两类分流 =====================
+        private Task<bool> ApplyNetworkConfigBackgroundAsync(ApplyContext ctx)
+        {
+            return (ctx.IsEnabled && ctx.IsConnected)
+                ? ApplyOnlineConfigAsync(ctx)
+                : ApplyOfflineOrDisabledConfigAsync(ctx);
+        }
+
+        // ===================== 类别一：网卡在线修改（优先原地更新，不断现有 TCP） =====================
+        private Task<bool> ApplyOnlineConfigAsync(ApplyContext ctx)
+        {
+            lock (_pendingDisabledConfigs)
+                _pendingDisabledConfigs.Remove(ctx.NicName);
+            return ctx.UseDhcp ? ApplyOnlineDhcpAsync(ctx) : ApplyOnlineStaticAsync(ctx);
+        }
+
+        private async Task<bool> ApplyOnlineDhcpAsync(ApplyContext ctx)
         {
             bool allOk = true;
-            if (ctx.UseDhcp)
+            if (!ctx.LastUseDhcp)
             {
-                if (!ctx.LastUseDhcp)
-                {
-                    string addrCmd = $"interface ip set address name=\"{ctx.NicName}\" source=dhcp";
-                    string dnsCmd = $"interface ip set dns name=\"{ctx.NicName}\" source=dhcp";
-                    AddMessage("netsh " + addrCmd);
-                    AddMessage("netsh " + dnsCmd);
-                    allOk &= RunNetshCommand(addrCmd);
-                    allOk &= RunNetshCommand(dnsCmd);
-
-                    if (allOk)
-                    {
-                        var sw = Stopwatch.StartNew();
-                        while (sw.ElapsedMilliseconds < 15000)
-                        {
-                            var adapter = FindNetworkInterfaceByName(ctx.NicName);
-                            if (adapter != null)
-                            {
-                                bool isDhcp = false;
-                                try { isDhcp = adapter.GetIPProperties().GetIPv4Properties().IsDhcpEnabled; } catch { }
-                                if (isDhcp && HasValidIpv4(adapter))
-                                    break;
-                                if (adapter.OperationalStatus != OperationalStatus.Up && isDhcp && sw.ElapsedMilliseconds >= 1500)
-                                    break;
-                            }
-                            await Task.Delay(500);
-                        }
-                    }
-                }
-
+                allOk &= SetDhcpAddressAndDns(ctx.NicName);
                 if (allOk)
-                {
-                    allOk &= ApplySecondaryIp(ctx, primaryReset: !ctx.LastUseDhcp);
-                    if (allOk && (ctx.Use2Ip || ctx.LastUse2Ip))
-                    {
-                        var sw = Stopwatch.StartNew();
-                        while (sw.ElapsedMilliseconds < 1500)
-                        {
-                            var adapter = FindNetworkInterfaceByName(ctx.NicName);
-                            if (adapter != null)
-                            {
-                                string[] cur = ReadAdapterIpv4Config(adapter, out bool curDhcp, out bool curUse2Ip, out _);
-                                if (curDhcp && curUse2Ip == ctx.Use2Ip && (!ctx.Use2Ip || (cur[6] == ctx.IP2 && cur[7] == ctx.Mask2)))
-                                    break;
-                            }
-                            await Task.Delay(150);
-                        }
-                    }
-                }
-                return allOk;
+                    await WaitForIpv4ReadyAsync(ctx.NicName, 15000, requireDhcp: true);
             }
 
+            if (allOk)
+            {
+                bool ip2Changed = HasIp2Changed(ctx);
+                allOk &= ApplySecondaryIp(ctx, primaryReset: !ctx.LastUseDhcp);
+                if (allOk && ip2Changed)
+                    WriteRegistryIpv4Config(ctx);
+                if (allOk && (ctx.Use2Ip || ctx.LastUse2Ip))
+                    await WaitForAdapterMatchedAsync(ctx, 1500);
+            }
+            return allOk;
+        }
+
+        private async Task<bool> ApplyOnlineStaticAsync(ApplyContext ctx)
+        {
+            bool allOk = true;
             bool ip1Changed = ctx.LastUseDhcp || ctx.IP1 != ctx.LastArray[1];
             bool mask1Changed = ctx.Mask1 != ctx.LastArray[2];
             bool gwChanged = ctx.Gateway != ctx.LastArray[3];
@@ -741,16 +1165,11 @@ namespace ipset
 
             if (ip1Changed)
             {
-                // IP1 本身改变（或 DHCP 转静态）：重置主地址
-                string cmd = string.IsNullOrEmpty(ctx.Gateway)
-                    ? $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1}"
-                    : $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1} {ctx.Gateway}";
-                AddMessage("netsh " + cmd);
-                allOk &= RunNetshCommand(cmd);
+                allOk &= SetStaticPrimaryAddress(ctx.NicName, ctx.IP1, ctx.Mask1, ctx.Gateway);
             }
             else
             {
-                // IP1 未变：尽量原地更新掩码与网关，避免触发 DAD 断开现有 TCP 连接与服务
+                // IP1 未变：尽量原地更新掩码与网关，避免触发 DAD 断开现有 TCP 连接
                 if (mask1Changed)
                 {
                     if (TryUpdateMaskInPlace(ctx.InterfaceIndex, ctx.IP1, ctx.Mask1))
@@ -760,111 +1179,168 @@ namespace ipset
                     else
                     {
                         primaryReset = true;
-                        string cmd = string.IsNullOrEmpty(ctx.Gateway)
-                            ? $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1}"
-                            : $"interface ipv4 set address \"{ctx.NicName}\" static {ctx.IP1} {ctx.Mask1} {ctx.Gateway}";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
+                        allOk &= SetStaticPrimaryAddress(ctx.NicName, ctx.IP1, ctx.Mask1, ctx.Gateway);
                     }
                 }
 
                 if (!primaryReset && gwChanged)
-                {
-                    if (!string.IsNullOrEmpty(ctx.Gateway))
-                    {
-                        bool gwOk = InvokeWmiNetConfig(ctx.AdapterId, "SetGateways", p =>
-                        {
-                            p["DefaultIPGateway"] = new[] { ctx.Gateway };
-                            p["GatewayCostMetric"] = new ushort[] { 1 };
-                        });
-                        if (gwOk)
-                        {
-                            AddMessage($"更新网关为 {ctx.Gateway}（保留现有TCP连接）");
-                        }
-                        else
-                        {
-                            if (!string.IsNullOrEmpty(ctx.LastArray[3]))
-                                RunNetshCommand($"interface ipv4 delete route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.LastArray[3]}", logFailure: false);
-                            string cmd = $"interface ipv4 add route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.Gateway}";
-                            AddMessage("netsh " + cmd);
-                            allOk &= RunNetshCommand(cmd);
-                        }
-                    }
-                    else if (!string.IsNullOrEmpty(ctx.LastArray[3]))
-                    {
-                        string cmd = $"interface ipv4 delete route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.LastArray[3]}";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
-                    }
-                }
+                    allOk &= UpdateOnlineGatewayInPlace(ctx);
             }
 
-            // 第二 IP：若主地址已重建则只需重新添加 IP2；否则原地改掩码或先删旧 IP2 再添新 IP2
             allOk &= ApplySecondaryIp(ctx, primaryReset);
 
-            // DNS 修改：优先单次 WMI 调用（毫秒级，不影响现有连接），失败再回退 netsh
             if (ctx.LastUseDhcp || ctx.DNS1 != ctx.LastArray[4] || ctx.DNS2 != ctx.LastArray[5])
-            {
-                string[] dnsList = null;
-                if (!string.IsNullOrEmpty(ctx.DNS1))
-                    dnsList = string.IsNullOrEmpty(ctx.DNS2) ? new[] { ctx.DNS1 } : new[] { ctx.DNS1, ctx.DNS2 };
+                allOk &= UpdateOnlineDns(ctx);
 
-                if (InvokeWmiNetConfig(ctx.AdapterId, "SetDNSServerSearchOrder", p => p["DNSServerSearchOrder"] = dnsList))
-                {
-                    AddMessage(dnsList == null ? "已清空静态DNS（保留现有TCP连接）" : $"已更新DNS为 {string.Join(", ", dnsList)}（保留现有TCP连接）");
-                }
-                else
-                {
-                    if (!string.IsNullOrEmpty(ctx.DNS1))
-                    {
-                        string cmd = $"interface ipv4 set dns \"{ctx.NicName}\" static {ctx.DNS1} register=primary";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
-                    }
-                    else
-                    {
-                        string cmd = $"interface ipv4 delete dns \"{ctx.NicName}\" all";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
-                    }
+            // 原地改掩码（SetUnicastIpAddressEntry）不一定同步回 Tcpip 注册表，补齐以保证拔线/禁用时读到一致配置
+            if (allOk && !primaryReset && (mask1Changed || (ctx.Use2Ip && ctx.Mask2 != ctx.LastArray[7])))
+                WriteRegistryIpv4Config(ctx);
 
-                    if (!string.IsNullOrEmpty(ctx.DNS2))
-                    {
-                        string cmd = $"interface ipv4 add dns \"{ctx.NicName}\" {ctx.DNS2}";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
-                    }
-                }
-            }
-
-            // 等待配置同步到系统网络接口：IP未变时最多等 1.5 秒（通常 0~150ms 即完成），IP改变时最多等 10 秒
             if (allOk && !string.IsNullOrEmpty(ctx.IP1))
-            {
-                int maxWaitMs = primaryReset ? 10000 : 1500;
-                var sw = Stopwatch.StartNew();
-                while (true)
-                {
-                    var adapter = FindNetworkInterfaceByName(ctx.NicName);
-                    if (adapter != null)
-                    {
-                        string[] cur = ReadAdapterIpv4Config(adapter, out bool curDhcp, out bool curUse2Ip, out _);
-                        bool matched = !curDhcp
-                            && cur[1] == ctx.IP1 && cur[2] == ctx.Mask1 && cur[3] == ctx.Gateway
-                            && cur[4] == ctx.DNS1 && cur[5] == ctx.DNS2
-                            && curUse2Ip == ctx.Use2Ip
-                            && (!ctx.Use2Ip || (cur[6] == ctx.IP2 && cur[7] == ctx.Mask2));
-                        if (matched)
-                            break;
-                        if (adapter.OperationalStatus != OperationalStatus.Up && sw.ElapsedMilliseconds >= 1000)
-                            break;
-                    }
-                    if (sw.ElapsedMilliseconds >= maxWaitMs)
-                        break;
-                    await Task.Delay(150);
-                }
-            }
+                await WaitForAdapterMatchedAsync(ctx, primaryReset ? 10000 : 1500);
 
             return allOk;
+        }
+
+        private static async Task WaitForAdapterMatchedAsync(ApplyContext ctx, int maxWaitMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                var adapter = FindNetworkInterfaceByName(ctx.NicName);
+                if (adapter != null)
+                {
+                    string[] cur = ReadAdapterIpv4Config(adapter, out bool curDhcp, out bool curUse2Ip, out _);
+                    if (IsAdapterMatched(ctx, cur, curDhcp, curUse2Ip))
+                        break;
+                    if (!ctx.UseDhcp && adapter.OperationalStatus != OperationalStatus.Up && sw.ElapsedMilliseconds >= 1000)
+                        break;
+                }
+                await Task.Delay(150);
+            }
+        }
+
+        private bool UpdateOnlineGatewayInPlace(ApplyContext ctx)
+        {
+            if (!string.IsNullOrEmpty(ctx.Gateway))
+            {
+                bool gwOk = InvokeWmiNetConfig(ctx.AdapterId, "SetGateways", p =>
+                {
+                    p["DefaultIPGateway"] = new[] { ctx.Gateway };
+                    p["GatewayCostMetric"] = new ushort[] { 1 };
+                });
+                if (gwOk)
+                {
+                    AddMessage($"更新网关为 {ctx.Gateway}（保留现有TCP连接）");
+                    return true;
+                }
+
+                if (!string.IsNullOrEmpty(ctx.LastArray[3]))
+                    RunNetshCommand($"interface ipv4 delete route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.LastArray[3]}", logFailure: false);
+                return RunNetshLogged($"interface ipv4 add route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.Gateway}");
+            }
+
+            if (!string.IsNullOrEmpty(ctx.LastArray[3]))
+                return RunNetshLogged($"interface ipv4 delete route 0.0.0.0/0 \"{ctx.NicName}\" {ctx.LastArray[3]}");
+            return true;
+        }
+
+        private bool UpdateOnlineDns(ApplyContext ctx)
+        {
+            string[] dnsList = null;
+            if (!string.IsNullOrEmpty(ctx.DNS1))
+                dnsList = string.IsNullOrEmpty(ctx.DNS2) ? new[] { ctx.DNS1 } : new[] { ctx.DNS1, ctx.DNS2 };
+
+            if (InvokeWmiNetConfig(ctx.AdapterId, "SetDNSServerSearchOrder", p => p["DNSServerSearchOrder"] = dnsList))
+            {
+                AddMessage(dnsList == null ? "已清空静态DNS（保留现有TCP连接）" : $"已更新DNS为 {string.Join(", ", dnsList)}（保留现有TCP连接）");
+                return true;
+            }
+            return ApplyStaticDnsViaNetsh(ctx.NicName, ctx.DNS1, ctx.DNS2, offline: false);
+        }
+
+        // ===================== 类别二：网卡离线 / 禁用修改（写入持久配置并处理租约状态） =====================
+        private async Task<bool> ApplyOfflineOrDisabledConfigAsync(ApplyContext ctx)
+        {
+            // 1. 网卡已停用：仅写注册表持久配置（静态→DHCP 时同步保留原 IP 作为快速续租提示），并记录待启用同步
+            if (!ctx.IsEnabled)
+            {
+                bool regOk = WriteRegistryIpv4Config(ctx);
+                if (regOk)
+                {
+                    if (ctx.UseDhcp && !ctx.LastUseDhcp)
+                        SeedDhcpLeaseHint(ctx.AdapterId, ctx.LastArray);
+                    lock (_pendingDisabledConfigs)
+                        _pendingDisabledConfigs[ctx.NicName] = ctx;
+                }
+                AddMessage(regOk ? "网卡当前已停用，已写入注册表配置（启用网卡后自动生效）" : "写入注册表配置失败");
+                return regOk;
+            }
+
+            lock (_pendingDisabledConfigs)
+                _pendingDisabledConfigs.Remove(ctx.NicName);
+
+            // 2. 网卡已启用但未点亮，按 4 种状态迁移分别处理：
+            // 2a. DHCP → DHCP：不清空已有租约，仅在第二 IP 变化时局部更新
+            if (ctx.UseDhcp && ctx.LastUseDhcp)
+            {
+                if (!HasIp2Changed(ctx))
+                {
+                    AddMessage("网卡当前未点亮，已保持原有DHCP租约配置（点亮后可快速重连）");
+                    return true;
+                }
+
+                bool ip2Ok = ApplySecondaryIp(ctx, primaryReset: false);
+                WriteRegistryIpv4Config(ctx);
+                AddMessage(ip2Ok ? "网卡当前未点亮，已保持原有DHCP租约并更新第二IP" : "网卡当前未点亮，更新第二IP失败");
+                return ip2Ok;
+            }
+
+            // 2b. 静态 → DHCP：切 DHCP 后在停用/启用间隙写入原 IP 租约提示，插线时直接 INIT-REBOOT 秒连原 IP
+            if (ctx.UseDhcp)
+            {
+                bool ok = SetDhcpAddressAndDns(ctx.NicName);
+                if (ctx.Use2Ip)
+                    ok &= ApplySecondaryIp(ctx, primaryReset: true);
+                ok |= WriteRegistryIpv4Config(ctx);
+
+                if (ok && IsUsableIpv4(ctx.LastArray[1]))
+                {
+                    AddMessage($"离线 静态→DHCP：保留原 IP({ctx.LastArray[1]}) 为快速续租提示并重载离线网卡...");
+                    RestartAdapter(ctx.NicName, () => SeedDhcpLeaseHint(ctx.AdapterId, ctx.LastArray));
+                }
+                AddMessage(ok ? "网卡当前未点亮，已写入持久配置（点亮后自动生效）" : "网卡未点亮且写入持久配置失败");
+                return ok;
+            }
+
+            // 2c. DHCP → 静态：先经临时假 IP/假网关 + 清租约键 + 重载离线网卡释放 DhcpClient 旧上下文，防插线时误删同 IP/网关
+            if (ctx.LastUseDhcp)
+            {
+                string tempIp = "198.18.254.2";
+                string tempGw = "198.18.254.1";
+                if (ctx.IP1 == tempIp || ctx.IP2 == tempIp || ctx.Gateway == tempGw
+                    || ctx.LastArray[1] == tempIp || ctx.LastArray[3] == tempGw || ctx.LastArray[6] == tempIp)
+                {
+                    tempIp = "198.18.253.2";
+                    tempGw = "198.18.253.1";
+                }
+
+                AddMessage("离线 DHCP→静态：先切换临时过渡 IP/网关以释放旧租约...");
+                SetStaticPrimaryAddress(ctx.NicName, tempIp, "255.255.255.252", tempGw, logFailure: false);
+                ClearStaleDhcpRegistryValues(ctx.AdapterId);
+                await Task.Delay(400);
+                RestartAdapter(ctx.NicName);
+            }
+
+            // 2d. 写入目标静态配置（静态→静态直达；DHCP→静态在释放旧租约后直达）
+            bool staticOk = SetStaticPrimaryAddress(ctx.NicName, ctx.IP1, ctx.Mask1, ctx.Gateway);
+            if (ctx.Use2Ip)
+                staticOk &= ApplySecondaryIp(ctx, primaryReset: true);
+            ApplyStaticDnsViaNetsh(ctx.NicName, ctx.DNS1, ctx.DNS2, offline: true);
+            staticOk |= WriteRegistryIpv4Config(ctx);
+
+            AddMessage(staticOk ? "网卡当前未点亮，已写入持久配置（点亮后自动生效）" : "网卡未点亮且写入持久配置失败");
+            return staticOk;
         }
 
         private async Task ExecuteApplyConfigAsync()
@@ -1192,19 +1668,11 @@ namespace ipset
 
                 ShowCurrentAdapterState();
 
-                // 若启用了 DHCP 且刚重启完尚未拿到有效 IP，再短等并刷新一次 IP 显示
-                if (_nicEnable && _useDhcp && string.IsNullOrEmpty(TextBox_IP1.Text))
+                // 若启用了 DHCP 且刚重启完尚未拿到完整 IP/网关，再短等并刷新一次显示
+                if (_nicEnable && _useDhcp && (string.IsNullOrEmpty(TextBox_IP1.Text) || string.IsNullOrEmpty(TextBox_GateWay.Text)))
                 {
-                    for (int i = 0; i < 10; i++)
-                    {
-                        await Task.Delay(500);
-                        var adapter = FindNetworkInterfaceByName(cardName);
-                        if (adapter != null && HasValidIpv4(adapter))
-                        {
-                            ShowCurrentAdapterState();
-                            break;
-                        }
-                    }
+                    if (await WaitForIpv4ReadyAsync(cardName, 4500))
+                        ShowCurrentAdapterState();
                 }
 
                 string actualMac = TextBox_MAC.Text.Trim();
@@ -1290,13 +1758,38 @@ namespace ipset
             });
         }
 
-        private void RestartAdapter(string cardName)
+        private static bool HasIpv4Gateway(NetworkInterface adapter)
+        {
+            return adapter.GetIPProperties().GatewayAddresses.Any(g =>
+                g.Address != null && g.Address.AddressFamily == AddressFamily.InterNetwork);
+        }
+
+        private void RestartAdapter(string cardName, Action beforeEnable = null)
         {
             if (InvokeWmiAdapterPower(cardName, false) != true)
                 RunNetshCommand($"interface set interface name=\"{cardName}\" admin=disabled", logFailure: false);
-            System.Threading.Thread.Sleep(1000);
+
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 3000)
+            {
+                System.Threading.Thread.Sleep(250);
+                if (FindNetworkInterfaceByName(cardName) == null)
+                    break;
+            }
+            System.Threading.Thread.Sleep(300);
+
+            beforeEnable?.Invoke();
+
             if (InvokeWmiAdapterPower(cardName, true) != true)
                 RunNetshCommand($"interface set interface name=\"{cardName}\" admin=enabled", logFailure: false);
+
+            sw.Restart();
+            while (sw.ElapsedMilliseconds < 6000)
+            {
+                System.Threading.Thread.Sleep(250);
+                if (FindNetworkInterfaceByName(cardName) != null)
+                    break;
+            }
         }
 
         // 查找 WMI 网卡并执行启用/停用（同时支持物理与虚拟网卡）；null=未找到，true=成功，false=失败
@@ -1318,8 +1811,8 @@ namespace ipset
                                 continue;
                             try
                             {
-                                manage.InvokeMethod(enable ? "Enable" : "Disable", null);
-                                return true;
+                                object ret = manage.InvokeMethod(enable ? "Enable" : "Disable", null);
+                                return ret != null && Convert.ToUInt32(ret) == 0;
                             }
                             catch
                             {
@@ -1357,20 +1850,45 @@ namespace ipset
 
                 if (powerResult.Value)
                 {
-                    var sw = Stopwatch.StartNew();
-                    int maxWaitMs = isEnableAction ? 8000 : 4000;
-                    while (sw.ElapsedMilliseconds < maxWaitMs)
+                    if (isEnableAction)
                     {
-                        await Task.Delay(500);
-                        var adapter = FindNetworkInterfaceByName(cardName);
-                        if (isEnableAction)
+                        await WaitForIpv4ReadyAsync(cardName, 10000, requireDhcp: false, noIpCutoffMs: 3000);
+                    }
+                    else
+                    {
+                        var sw = Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 4000 && FindNetworkInterfaceByName(cardName) != null)
+                            await Task.Delay(300);
+                    }
+                }
+
+                if (powerResult.Value && isEnableAction)
+                {
+                    ApplyContext pending = null;
+                    lock (_pendingDisabledConfigs)
+                    {
+                        if (_pendingDisabledConfigs.TryGetValue(cardName, out pending))
+                            _pendingDisabledConfigs.Remove(cardName);
+                    }
+
+                    var enabledAdapter = pending != null ? FindNetworkInterfaceByName(cardName) : null;
+                    if (pending != null && enabledAdapter != null)
+                    {
+                        // 必须检查系统 NSI 实际的 IsDhcpEnabled，不能只看离线时从注册表回填的 curDhcp
+                        bool actualDhcp = false;
+                        try { actualDhcp = enabledAdapter.GetIPProperties().GetIPv4Properties().IsDhcpEnabled; } catch { }
+                        string[] cur = ReadAdapterIpv4Config(enabledAdapter, out _, out bool curUse2Ip, out _);
+                        if (!IsAdapterMatched(pending, cur, actualDhcp, curUse2Ip))
                         {
-                            if (adapter != null && (HasValidIpv4(adapter) || sw.ElapsedMilliseconds >= 3000))
-                                break;
-                        }
-                        else if (adapter == null)
-                        {
-                            break;
+                            pending.IsEnabled = true;
+                            pending.IsConnected = enabledAdapter.OperationalStatus == OperationalStatus.Up;
+                            pending.InterfaceIndex = GetIpv4InterfaceIndex(enabledAdapter);
+                            pending.LastUseDhcp = actualDhcp;
+                            pending.LastUse2Ip = curUse2Ip;
+                            if (!pending.UseDhcp || IsUsableIpv4(cur[1]))
+                                pending.LastArray = cur;
+                            AddMessage("正在同步网卡停用期间修改的配置...");
+                            await Task.Run(() => ApplyNetworkConfigBackgroundAsync(pending));
                         }
                     }
                 }
