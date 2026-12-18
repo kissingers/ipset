@@ -124,22 +124,23 @@ namespace ipset
             TextBox_Message.ScrollToEnd();
         }
 
-        public void SetColor(Brush background, bool editEnable)
+        public void SetColor(Brush background, bool editEnable, bool? edit2IpEnable = null)
         {
+            bool allow2Ip = edit2IpEnable ?? editEnable;
             TextBox_IP1.Background = background;
             TextBox_Mask1.Background = background;
             TextBox_GateWay.Background = background;
             TextBox_DNS1.Background = background;
             TextBox_DNS2.Background = background;
-            TextBox_IP2.Background = background;
-            TextBox_Mask2.Background = background;
+            TextBox_IP2.Background = allow2Ip && background == BrushDhcpConnected ? BrushWhite : background;
+            TextBox_Mask2.Background = allow2Ip && background == BrushDhcpConnected ? BrushWhite : background;
             TextBox_IP1.IsEnabled = editEnable;
             TextBox_Mask1.IsEnabled = editEnable;
             TextBox_GateWay.IsEnabled = editEnable;
             TextBox_DNS1.IsEnabled = editEnable;
             TextBox_DNS2.IsEnabled = editEnable;
-            TextBox_IP2.IsEnabled = editEnable;
-            TextBox_Mask2.IsEnabled = editEnable;
+            TextBox_IP2.IsEnabled = allow2Ip;
+            TextBox_Mask2.IsEnabled = allow2Ip;
         }
 
         // 查询网卡列表并刷新下拉框（在后台查询 WMI，在 UI 线程赋值）
@@ -403,24 +404,47 @@ namespace ipset
             catch { }
             cfg[0] = useDhcp ? "true" : "false";
 
-            int ipIdx = 0;
+            var ipv4List = new List<UnicastIPAddressInformation>();
             foreach (UnicastIPAddressInformation ipadd in ip.UnicastAddresses)
             {
-                if (ipadd.Address == null || ipadd.Address.AddressFamily != AddressFamily.InterNetwork)
-                    continue;
-                ipIdx++;
-                if (ipIdx == 1)
+                if (ipadd.Address != null && ipadd.Address.AddressFamily == AddressFamily.InterNetwork)
+                    ipv4List.Add(ipadd);
+            }
+
+            if (useDhcp)
+            {
+                // DHCP 与静态第二 IP 共存时，优先把 DHCP 租约地址识别为 IP1，Manual 地址识别为 IP2
+                UnicastIPAddressInformation primary = ipv4List.FirstOrDefault(u => u.PrefixOrigin == PrefixOrigin.Dhcp)
+                    ?? ipv4List.FirstOrDefault(u => u.PrefixOrigin != PrefixOrigin.Manual);
+                UnicastIPAddressInformation secondary = ipv4List.FirstOrDefault(u => u != primary && u.PrefixOrigin == PrefixOrigin.Manual)
+                    ?? ipv4List.FirstOrDefault(u => u != primary);
+
+                if (primary != null)
                 {
-                    cfg[1] = ipadd.Address.ToString();
-                    cfg[2] = ipadd.IPv4Mask?.ToString() ?? "";
+                    cfg[1] = primary.Address.ToString();
+                    cfg[2] = primary.IPv4Mask?.ToString() ?? "";
                 }
-                else if (ipIdx == 2)
+                if (secondary != null)
                 {
                     use2Ip = true;
-                    cfg[6] = ipadd.Address.ToString();
-                    cfg[7] = ipadd.IPv4Mask?.ToString() ?? "";
+                    cfg[6] = secondary.Address.ToString();
+                    cfg[7] = secondary.IPv4Mask?.ToString() ?? "";
                     cfg[8] = "true";
-                    break;
+                }
+            }
+            else
+            {
+                if (ipv4List.Count >= 1)
+                {
+                    cfg[1] = ipv4List[0].Address.ToString();
+                    cfg[2] = ipv4List[0].IPv4Mask?.ToString() ?? "";
+                }
+                if (ipv4List.Count >= 2)
+                {
+                    use2Ip = true;
+                    cfg[6] = ipv4List[1].Address.ToString();
+                    cfg[7] = ipv4List[1].IPv4Mask?.ToString() ?? "";
+                    cfg[8] = "true";
                 }
             }
 
@@ -498,6 +522,27 @@ namespace ipset
                 string err = NetValidation.ValidateSchemeInputs(
                     ctx.IP1, ctx.Mask1, ctx.Gateway, ctx.DNS1, ctx.DNS2,
                     ctx.Use2Ip, ctx.IP2, ctx.Mask2, checkFirstOctet: true);
+                if (err != null)
+                {
+                    MessageBox.Show(err);
+                    AddMessage("配置校验失败: " + err);
+                    AddMessage("-----------需要修改的IP不符合规范,更改IP不成功-----------");
+                    return false;
+                }
+            }
+            else if (_use2Ip)
+            {
+                ctx.IP2 = TextBox_IP2.Text.Trim();
+                ctx.Mask2 = TextBox_Mask2.Text.Trim();
+
+                string err = null;
+                if (!NetValidation.IsValidIPv4(ctx.IP2, checkFirstOctet: true))
+                    err = "无效的第二IP地址: " + ctx.IP2;
+                else if (!NetValidation.IsValidMask(ctx.Mask2))
+                    err = "无效的第二网络掩码: " + ctx.Mask2;
+                else if (!string.IsNullOrEmpty(lastArray[1]) && string.Equals(ctx.IP2, lastArray[1], StringComparison.Ordinal))
+                    err = "第二IP与当前DHCP主IP地址不能相同！";
+
                 if (err != null)
                 {
                     MessageBox.Show(err);
@@ -588,35 +633,102 @@ namespace ipset
             return false;
         }
 
+        private bool ApplySecondaryIp(ApplyContext ctx, bool primaryReset)
+        {
+            bool allOk = true;
+            bool ip2Changed = ctx.IP2 != ctx.LastArray[6];
+            bool mask2Changed = ctx.Mask2 != ctx.LastArray[7];
+
+            if (!primaryReset && ctx.LastUse2Ip)
+            {
+                if (!ctx.Use2Ip || ip2Changed)
+                {
+                    if (!string.IsNullOrEmpty(ctx.LastArray[6]))
+                    {
+                        string cmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
+                        AddMessage("netsh " + cmd);
+                        allOk &= RunNetshCommand(cmd);
+                    }
+                }
+                else if (mask2Changed && !TryUpdateMaskInPlace(ctx.InterfaceIndex, ctx.IP2, ctx.Mask2))
+                {
+                    string delCmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
+                    AddMessage("netsh " + delCmd);
+                    allOk &= RunNetshCommand(delCmd);
+                    ip2Changed = true; // 触发下方重新添加
+                }
+            }
+
+            if (ctx.Use2Ip && (primaryReset || !ctx.LastUse2Ip || ip2Changed) && !string.IsNullOrEmpty(ctx.IP2) && !string.IsNullOrEmpty(ctx.Mask2))
+            {
+                if (ctx.UseDhcp)
+                {
+                    // 允许 DHCP 与静态辅助 IP 共存（Win10 1703+ / Win11），避免改动主 DHCP 连接
+                    string coexCmd = $"interface ipv4 set interface interface=\"{ctx.NicName}\" dhcpstaticipcoexistence=enabled";
+                    AddMessage("netsh " + coexCmd);
+                    allOk &= RunNetshCommand(coexCmd);
+                }
+
+                string cmd = $"interface ipv4 add address \"{ctx.NicName}\" {ctx.IP2} {ctx.Mask2}";
+                AddMessage("netsh " + cmd);
+                allOk &= RunNetshCommand(cmd);
+            }
+
+            return allOk;
+        }
+
         // 纯后台执行网卡 IP/DNS 修改（IP不变时仅局部修改掩码/网关/DNS，不断开现有TCP连接与服务）
         private async Task<bool> ApplyNetworkConfigBackgroundAsync(ApplyContext ctx)
         {
             bool allOk = true;
             if (ctx.UseDhcp)
             {
-                string addrCmd = $"interface ip set address name=\"{ctx.NicName}\" source=dhcp";
-                string dnsCmd = $"interface ip set dns name=\"{ctx.NicName}\" source=dhcp";
-                AddMessage("netsh " + addrCmd);
-                AddMessage("netsh " + dnsCmd);
-                allOk &= RunNetshCommand(addrCmd);
-                allOk &= RunNetshCommand(dnsCmd);
+                if (!ctx.LastUseDhcp)
+                {
+                    string addrCmd = $"interface ip set address name=\"{ctx.NicName}\" source=dhcp";
+                    string dnsCmd = $"interface ip set dns name=\"{ctx.NicName}\" source=dhcp";
+                    AddMessage("netsh " + addrCmd);
+                    AddMessage("netsh " + dnsCmd);
+                    allOk &= RunNetshCommand(addrCmd);
+                    allOk &= RunNetshCommand(dnsCmd);
+
+                    if (allOk)
+                    {
+                        var sw = Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 15000)
+                        {
+                            var adapter = FindNetworkInterfaceByName(ctx.NicName);
+                            if (adapter != null)
+                            {
+                                bool isDhcp = false;
+                                try { isDhcp = adapter.GetIPProperties().GetIPv4Properties().IsDhcpEnabled; } catch { }
+                                if (isDhcp && HasValidIpv4(adapter))
+                                    break;
+                                if (adapter.OperationalStatus != OperationalStatus.Up && isDhcp && sw.ElapsedMilliseconds >= 1500)
+                                    break;
+                            }
+                            await Task.Delay(500);
+                        }
+                    }
+                }
 
                 if (allOk)
                 {
-                    var sw = Stopwatch.StartNew();
-                    while (sw.ElapsedMilliseconds < 15000)
+                    allOk &= ApplySecondaryIp(ctx, primaryReset: !ctx.LastUseDhcp);
+                    if (allOk && (ctx.Use2Ip || ctx.LastUse2Ip))
                     {
-                        var adapter = FindNetworkInterfaceByName(ctx.NicName);
-                        if (adapter != null)
+                        var sw = Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 1500)
                         {
-                            bool isDhcp = false;
-                            try { isDhcp = adapter.GetIPProperties().GetIPv4Properties().IsDhcpEnabled; } catch { }
-                            if (isDhcp && HasValidIpv4(adapter))
-                                break;
-                            if (adapter.OperationalStatus != OperationalStatus.Up && isDhcp && sw.ElapsedMilliseconds >= 1500)
-                                break;
+                            var adapter = FindNetworkInterfaceByName(ctx.NicName);
+                            if (adapter != null)
+                            {
+                                string[] cur = ReadAdapterIpv4Config(adapter, out bool curDhcp, out bool curUse2Ip, out _);
+                                if (curDhcp && curUse2Ip == ctx.Use2Ip && (!ctx.Use2Ip || (cur[6] == ctx.IP2 && cur[7] == ctx.Mask2)))
+                                    break;
+                            }
+                            await Task.Delay(150);
                         }
-                        await Task.Delay(500);
                     }
                 }
                 return allOk;
@@ -688,34 +800,7 @@ namespace ipset
             }
 
             // 第二 IP：若主地址已重建则只需重新添加 IP2；否则原地改掩码或先删旧 IP2 再添新 IP2
-            bool ip2Changed = ctx.IP2 != ctx.LastArray[6];
-            bool mask2Changed = ctx.Mask2 != ctx.LastArray[7];
-            if (!primaryReset && ctx.LastUse2Ip)
-            {
-                if (!ctx.Use2Ip || ip2Changed)
-                {
-                    if (!string.IsNullOrEmpty(ctx.LastArray[6]))
-                    {
-                        string cmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
-                        AddMessage("netsh " + cmd);
-                        allOk &= RunNetshCommand(cmd);
-                    }
-                }
-                else if (mask2Changed && !TryUpdateMaskInPlace(ctx.InterfaceIndex, ctx.IP2, ctx.Mask2))
-                {
-                    string delCmd = $"interface ipv4 delete address \"{ctx.NicName}\" {ctx.LastArray[6]}";
-                    AddMessage("netsh " + delCmd);
-                    allOk &= RunNetshCommand(delCmd);
-                    ip2Changed = true; // 触发下方重新添加
-                }
-            }
-
-            if (ctx.Use2Ip && (primaryReset || !ctx.LastUse2Ip || ip2Changed) && !string.IsNullOrEmpty(ctx.IP2) && !string.IsNullOrEmpty(ctx.Mask2))
-            {
-                string cmd = $"interface ipv4 add address \"{ctx.NicName}\" {ctx.IP2} {ctx.Mask2}";
-                AddMessage("netsh " + cmd);
-                allOk &= RunNetshCommand(cmd);
-            }
+            allOk &= ApplySecondaryIp(ctx, primaryReset);
 
             // DNS 修改：优先单次 WMI 调用（毫秒级，不影响现有连接），失败再回退 netsh
             if (ctx.LastUseDhcp || ctx.DNS1 != ctx.LastArray[4] || ctx.DNS2 != ctx.LastArray[5])
@@ -810,7 +895,12 @@ namespace ipset
                 ShowCurrentAdapterState();
                 if (ctx.UseDhcp)
                 {
-                    AddMessage($"获得了 IP={TextBox_IP1.Text} 掩码={TextBox_Mask1.Text} 网关={TextBox_GateWay.Text}");
+                    if (ctx.LastUseDhcp)
+                        AddMessage($"保持DHCP IP={TextBox_IP1.Text} 掩码={TextBox_Mask1.Text} 网关={TextBox_GateWay.Text}");
+                    else
+                        AddMessage($"获得了 IP={TextBox_IP1.Text} 掩码={TextBox_Mask1.Text} 网关={TextBox_GateWay.Text}");
+                    if (ctx.Use2Ip)
+                        AddMessage($"第二IP={TextBox_IP2.Text} 掩码={TextBox_Mask2.Text}");
                     AddMessage("-------------网卡自动获取IP地址结束---------------");
                 }
                 else
@@ -848,7 +938,7 @@ namespace ipset
 
             CheckBox_DHCP.IsChecked = _useDhcp;
             if (_useDhcp)
-                SetColor(_nicConnect ? BrushDhcpConnected : BrushDisconnected, false);
+                SetColor(_nicConnect ? BrushDhcpConnected : BrushDisconnected, false, true);
             else
                 SetColor(_nicConnect ? BrushWhite : BrushDisconnected, true);
 
@@ -1013,7 +1103,7 @@ namespace ipset
             TextBox_Mask2.Text = record[7];
 
             ChangeUI();
-            SetColor(BrushYellow, !isDhcp);
+            SetColor(BrushYellow, !isDhcp, true);
         }
 
         private async Task ChangeMacAddressAsync(string newMac)
