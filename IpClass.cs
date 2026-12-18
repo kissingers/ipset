@@ -56,6 +56,20 @@ namespace myipset
             return (inverted & (inverted + 1)) == 0;
         }
 
+        public static int GetMaskPrefixLength(string mask)
+        {
+            if (!IsValidMask(mask))
+                return -1;
+            uint maskVal = IpToUInt32(IPAddress.Parse(mask.Trim()));
+            int prefixLen = 0;
+            while ((maskVal & 0x80000000u) != 0)
+            {
+                prefixLen++;
+                maskVal <<= 1;
+            }
+            return prefixLen;
+        }
+
         public static string GetNetSegment(string ipAddress, string subnetMask)
         {
             byte[] ip = IPAddress.Parse(ipAddress.Trim()).GetAddressBytes();

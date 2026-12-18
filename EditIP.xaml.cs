@@ -40,7 +40,7 @@ namespace ipset
             else
             {
                 // 新建方案时默认传入主窗口当前显示的内容
-                TextBox_SchemeName.Text = "方案:" + DateTime.Now.ToString();
+                TextBox_SchemeName.Text = "新方案";
                 // 其他文本框默认留空，由主窗口传入初始值时可覆盖
             }
         }

@@ -386,6 +386,7 @@ namespace ipset
         {
             var cfg = new string[9];
             for (int i = 0; i < cfg.Length; i++) cfg[i] = "";
+            cfg[0] = "false";
             cfg[8] = "false";
 
             useDhcp = false;
@@ -400,6 +401,7 @@ namespace ipset
                 useDhcp = ipv4Props.IsDhcpEnabled;
             }
             catch { }
+            cfg[0] = useDhcp ? "true" : "false";
 
             int ipIdx = 0;
             foreach (UnicastIPAddressInformation ipadd in ip.UnicastAddresses)
@@ -505,9 +507,9 @@ namespace ipset
                 }
             }
 
-            // 校验通过后再记录历史，避免无效输入污染历史列表
+            // 校验通过后再记录历史，避免无效输入污染历史列表；当前索引指向末尾的“当前实际状态”位
             _historyRecords.Add(lastArray);
-            _historyCurrentIndex = _historyRecords.Count - 1;
+            _historyCurrentIndex = _historyRecords.Count;
             return true;
         }
 
@@ -516,17 +518,13 @@ namespace ipset
             if (ifIndex < 0 || string.IsNullOrEmpty(ipAddress) || string.IsNullOrEmpty(subnetMask))
                 return false;
 
+            int prefixLenInt = NetValidation.GetMaskPrefixLength(subnetMask);
+            if (prefixLenInt < 0)
+                return false;
+
             byte[] ipBytes = IPAddress.Parse(ipAddress).GetAddressBytes();
             int targetIp = BitConverter.ToInt32(ipBytes, 0);
-
-            byte[] maskBytes = IPAddress.Parse(subnetMask).GetAddressBytes();
-            uint maskVal = ((uint)maskBytes[0] << 24) | ((uint)maskBytes[1] << 16) | ((uint)maskBytes[2] << 8) | maskBytes[3];
-            byte prefixLen = 0;
-            while ((maskVal & 0x80000000u) != 0)
-            {
-                prefixLen++;
-                maskVal <<= 1;
-            }
+            byte prefixLen = (byte)prefixLenInt;
 
             IntPtr tablePtr = IntPtr.Zero;
             try
@@ -809,8 +807,7 @@ namespace ipset
             try
             {
                 bool result = await Task.Run(() => ApplyNetworkConfigBackgroundAsync(ctx));
-                SelectNetCard();
-                ChangeUI();
+                ShowCurrentAdapterState();
                 if (ctx.UseDhcp)
                 {
                     AddMessage($"获得了 IP={TextBox_IP1.Text} 掩码={TextBox_Mask1.Text} 网关={TextBox_GateWay.Text}");
@@ -1002,7 +999,11 @@ namespace ipset
 
         private void DisplayHistoryRecord(string[] record)
         {
-            CheckBox_DHCP.IsChecked = false;
+            bool isDhcp = record[0] == "true";
+            bool has2Ip = record[8] == "true";
+
+            _useDhcp = isDhcp;
+            _use2Ip = has2Ip;
             TextBox_IP1.Text = record[1];
             TextBox_Mask1.Text = record[2];
             TextBox_GateWay.Text = record[3];
@@ -1011,14 +1012,8 @@ namespace ipset
             TextBox_IP2.Text = record[6];
             TextBox_Mask2.Text = record[7];
 
-            bool has2Ip = record[8] == "true";
-            Visibility vis = has2Ip ? Visibility.Visible : Visibility.Hidden;
-            TextBox_IP2.Visibility = vis;
-            TextBox_Mask2.Visibility = vis;
-            Lable_IP2.Visibility = vis;
-            Lable_Mask2.Visibility = vis;
-            CheckBox_Enable2IP.IsChecked = has2Ip;
-            SetColor(BrushYellow, true);
+            ChangeUI();
+            SetColor(BrushYellow, !isDhcp);
         }
 
         private async Task ChangeMacAddressAsync(string newMac)
@@ -1105,8 +1100,7 @@ namespace ipset
                         break;
                 }
 
-                SelectNetCard();
-                ChangeUI();
+                ShowCurrentAdapterState();
 
                 // 若启用了 DHCP 且刚重启完尚未拿到有效 IP，再短等并刷新一次 IP 显示
                 if (_nicEnable && _useDhcp && string.IsNullOrEmpty(TextBox_IP1.Text))
@@ -1117,8 +1111,7 @@ namespace ipset
                         var adapter = FindNetworkInterfaceByName(cardName);
                         if (adapter != null && HasValidIpv4(adapter))
                         {
-                            SelectNetCard();
-                            ChangeUI();
+                            ShowCurrentAdapterState();
                             break;
                         }
                     }
@@ -1292,8 +1285,7 @@ namespace ipset
                     }
                 }
 
-                SelectNetCard();
-                ChangeUI();
+                ShowCurrentAdapterState();
 
                 if (isEnableAction)
                     MessageBox.Show(powerResult.Value ? "开启网卡成功!" : "开启网卡失败!");
@@ -1410,8 +1402,7 @@ namespace ipset
                 RunNetshCommand(ipv6Cmd, logFailure: false); // 兼容已禁用 IPv6 的系统
             });
 
-            SelectNetCard();
-            ChangeUI();
+            ShowCurrentAdapterState();
         }
 
         private async void Botton_ManualMTU_Click(object sender, RoutedEventArgs e)
@@ -1492,13 +1483,18 @@ namespace ipset
             ChangeUI();
         }
 
-        private void Botton_RefreshConfig_Click(object sender, RoutedEventArgs e)
+        private void ShowCurrentAdapterState()
         {
             SelectNetCard();
             ChangeUI();
+            _historyCurrentIndex = _historyRecords.Count;
+        }
+
+        private void Botton_RefreshConfig_Click(object sender, RoutedEventArgs e)
+        {
+            ShowCurrentAdapterState();
             if (_historyRecords.Count > 0)
             {
-                _historyCurrentIndex = _historyRecords.Count - 1;
                 AddMessage("历史记录已切到最新，序号: " + _historyCurrentIndex);
             }
         }
@@ -1515,6 +1511,9 @@ namespace ipset
                 MessageBox.Show("还没有历史记录");
                 return;
             }
+            if (_historyCurrentIndex > _historyRecords.Count)
+                _historyCurrentIndex = _historyRecords.Count;
+
             if (_historyCurrentIndex > 0)
             {
                 _historyCurrentIndex--;
@@ -1542,11 +1541,16 @@ namespace ipset
                 DisplayHistoryRecord(_historyRecords[_historyCurrentIndex]);
                 AddMessage("显示后一条历史记录，序号: " + _historyCurrentIndex);
             }
+            else if (_historyCurrentIndex == _historyRecords.Count - 1)
+            {
+                ShowCurrentAdapterState();
+                AddMessage("已切到当前实际IP和状态，序号: " + _historyCurrentIndex);
+            }
             else
             {
-                DisplayHistoryRecord(_historyRecords[_historyCurrentIndex]);
-                AddMessage("已是最近的历史记录，序号: " + _historyCurrentIndex);
-                MessageBox.Show("已是最近的历史记录，要显示当前IP，请点击刷新网卡信息");
+                ShowCurrentAdapterState();
+                AddMessage("已是当前实际IP和状态，序号: " + _historyCurrentIndex);
+                MessageBox.Show("已是当前实际IP和状态");
             }
         }
 
@@ -1557,8 +1561,7 @@ namespace ipset
                 return;
 
             _lastNetCardSelection = newSelection;
-            SelectNetCard();
-            ChangeUI();
+            ShowCurrentAdapterState();
         }
 
         private bool TryGetSelectedScheme(out string name, out NetConfig config)
@@ -1644,6 +1647,43 @@ namespace ipset
             await ExecuteApplyConfigAsync();
         }
 
+        private string EnsureUniqueSchemeName(string baseName)
+        {
+            if (!_netConfigDict.ContainsKey(baseName))
+                return baseName;
+
+            int suffix = 1;
+            string candidate;
+            do
+            {
+                candidate = $"{baseName}_{suffix}";
+                suffix++;
+            } while (_netConfigDict.ContainsKey(candidate));
+            return candidate;
+        }
+
+        private string BuildDefaultSchemeName(string ip1, string mask1)
+        {
+            string ip = ip1?.Trim() ?? "";
+            int prefixLen = NetValidation.GetMaskPrefixLength(mask1);
+            string baseName;
+            if (NetValidation.IsValidIPv4(ip) && prefixLen > 0)
+                baseName = $"{ip}/{prefixLen}";
+            else if (!string.IsNullOrEmpty(ip) && ip.IndexOfAny(new[] { '#', '|' }) < 0)
+                baseName = ip;
+            else
+                baseName = "新方案";
+            return EnsureUniqueSchemeName(baseName);
+        }
+
+        private string ResolveConflictSchemeName(string requestedName)
+        {
+            string finalName = EnsureUniqueSchemeName(requestedName);
+            if (finalName != requestedName)
+                AddMessage($"方案名 \"{requestedName}\" 已存在，已自动重命名为 \"{finalName}\"");
+            return finalName;
+        }
+
         private void FanAn_MenuItem_Edit_Click(object sender, EventArgs e)
         {
             if (!TryGetSelectedScheme(out string name, out NetConfig existingScheme))
@@ -1655,11 +1695,7 @@ namespace ipset
                 NetConfig updatedScheme = editWindow.Scheme;
                 if (updatedScheme.Name != name)
                 {
-                    if (_netConfigDict.ContainsKey(updatedScheme.Name))
-                    {
-                        MessageBox.Show($"已存在名为 \"{updatedScheme.Name}\" 的方案，无法重命名！");
-                        return;
-                    }
+                    updatedScheme.Name = ResolveConflictSchemeName(updatedScheme.Name);
                     _netConfigDict.Remove(name);
                 }
                 _netConfigDict[updatedScheme.Name] = updatedScheme;
@@ -1687,14 +1723,16 @@ namespace ipset
 
         private void FanAn_MenuItem_New_Click(object sender, EventArgs e)
         {
+            string ip1 = TextBox_IP1.Text.Trim();
+            string mask1 = TextBox_Mask1.Text.Trim();
             var defaultConfig = new NetConfig
             {
-                Name = "时间点:" + DateTime.Now.ToString(),
-                IP1 = TextBox_IP1.Text,
-                Mask1 = TextBox_Mask1.Text,
-                Gateway = TextBox_GateWay.Text,
-                DNS1 = TextBox_DNS1.Text,
-                DNS2 = TextBox_DNS2.Text,
+                Name = BuildDefaultSchemeName(ip1, mask1),
+                IP1 = ip1,
+                Mask1 = mask1,
+                Gateway = TextBox_GateWay.Text.Trim(),
+                DNS1 = TextBox_DNS1.Text.Trim(),
+                DNS2 = TextBox_DNS2.Text.Trim(),
                 IP2 = _use2Ip ? TextBox_IP2.Text.Trim() : "",
                 Mask2 = _use2Ip ? TextBox_Mask2.Text.Trim() : ""
             };
@@ -1703,11 +1741,7 @@ namespace ipset
             if (editWindow.ShowDialog() == true)
             {
                 NetConfig newScheme = editWindow.Scheme;
-                if (_netConfigDict.ContainsKey(newScheme.Name))
-                {
-                    MessageBox.Show($"已存在名为 \"{newScheme.Name}\" 的方案，请更换名称！");
-                    return;
-                }
+                newScheme.Name = ResolveConflictSchemeName(newScheme.Name);
                 _netConfigDict.Add(newScheme.Name, newScheme);
                 SaveConfig();
                 ReadConfig();
